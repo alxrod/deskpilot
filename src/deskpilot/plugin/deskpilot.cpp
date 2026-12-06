@@ -2462,6 +2462,13 @@ namespace {
         return HLSURFACE ? Desktop::View::CWindow::fromView(HLSURFACE->view()) : nullptr;
     }
 
+    // Whether the user can see a window. Hyprland's shouldRenderWindow asks only whether its workspace is in view, so it
+    // counts a hidden window on the workspace in view as in view, though Hyprland neither draws it nor sends the user's
+    // input there: a layout can keep windows out of view on the workspace shown (tapestry's Map-only windows are).
+    bool inView(const PHLWINDOW& window) {
+        return window && !window->isHidden() && g_pHyprRenderer->shouldRenderWindow(window);
+    }
+
     // Popups that mapped without a grab (hkAddOrStartGrab), by client. A grab closes its popups on a click outside them,
     // and a client waits for that: GTK takes no click on the window under an open menu. A press on the client's own
     // surfaces outside them, the user's or deskpilot's, closes them here instead. A press on another client closes
@@ -2481,7 +2488,7 @@ namespace {
             for (const auto& popup : popups | std::views::reverse) {
                 if (!OWN) {
                     const auto WINDOW = popupWindow(popup.lock());
-                    if (WINDOW && !g_pHyprRenderer->shouldRenderWindow(WINDOW))
+                    if (WINDOW && !inView(WINDOW))
                         continue;
                 }
                 popup->done();
@@ -2490,7 +2497,7 @@ namespace {
                 return true;
             std::erase_if(popups, [](const auto& popup) {
                 const auto WINDOW = popupWindow(popup.lock());
-                return !WINDOW || g_pHyprRenderer->shouldRenderWindow(WINDOW);
+                return !WINDOW || inView(WINDOW);
             });
             return popups.empty();
         });
@@ -2545,7 +2552,7 @@ namespace {
         std::erase_if(g_pumped, [&](const auto& entry) { return !entry.first || entry.second <= NOW; });
         for (const auto& [ref, until] : g_pumped) {
             const auto WINDOW = ref.lock();
-            if (!WINDOW->mapped() || g_pHyprRenderer->shouldRenderWindow(WINDOW) || !WINDOW->wlSurface() || !WINDOW->wlSurface()->resource())
+            if (!WINDOW->mapped() || inView(WINDOW) || !WINDOW->wlSurface() || !WINDOW->wlSurface()->resource())
                 continue;
             const auto FRAME = [&NOW](SP<CWLSurfaceResource> surface, const Vector2D&, void*) { surface->frame(NOW); };
             WINDOW->wlSurface()->resource()->breadthfirst(FRAME, nullptr);
@@ -2619,7 +2626,7 @@ namespace {
             return;
         }
         const auto WINDOW = popupWindow(popup);
-        if (WINDOW && !g_pHyprRenderer->shouldRenderWindow(WINDOW)) {
+        if (WINDOW && !inView(WINDOW)) {
             if (SURFACE)
                 g_ungrabbed[SURFACE->client()].emplace_back(popup);
             return;
@@ -2661,7 +2668,7 @@ namespace {
         if (reinterpret_cast<PopupFocusFn>(g_popupFocusHook->m_original)(self))
             return true;
         const auto WINDOW = self->windowOwner();
-        return WINDOW && WINDOW->mapped() && WINDOW->acceptsInput() && !g_pHyprRenderer->shouldRenderWindow(WINDOW) && self->wlSurface() &&
+        return WINDOW && WINDOW->mapped() && WINDOW->acceptsInput() && !inView(WINDOW) && self->wlSurface() &&
             self->wlSurface()->resource();
     }
 
