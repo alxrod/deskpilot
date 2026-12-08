@@ -3043,7 +3043,7 @@ namespace {
 
     // A save in progress: one read per type, from the current owner.
     struct SSaveRead {
-        std::string                    mime;
+        size_t                         index = 0; // its entry in the saved data: an owner may offer a type twice (Chrome does)
         Hyprutils::OS::CFileDescriptor fd;
         wl_event_source*               event = nullptr;
         bool                           done  = false;
@@ -3071,7 +3071,7 @@ namespace {
         auto* read = static_cast<SSaveRead*>(ptr);
         if (!g_saving)
             return 0;
-        auto& bytes = std::ranges::find_if(g_saving->saved->data, [&](const auto& entry) { return entry.first == read->mime; })->second;
+        auto& bytes = g_saving->saved->data[read->index].second;
         char  buf[65536];
         while (true) {
             const auto N = ::read(fd, buf, sizeof(buf));
@@ -3115,7 +3115,7 @@ namespace {
                 }
                 g_saving->saved->data.emplace_back(mime, std::string{});
                 auto read   = std::make_unique<SSaveRead>();
-                read->mime  = mime;
+                read->index = g_saving->saved->data.size() - 1;
                 read->fd    = Hyprutils::OS::CFileDescriptor{fds[0]};
                 read->event = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, fds[0], WL_EVENT_READABLE, onSavedReadable, read.get());
                 g_saving->reads.push_back(std::move(read));
