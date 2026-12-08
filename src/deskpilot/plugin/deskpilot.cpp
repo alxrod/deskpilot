@@ -375,8 +375,31 @@ namespace {
         uint64_t                           ticket = 0;
         std::string                        error;
         std::string                        code = "refused"; // see SOp::code
+        // Focus borrowing (tapestry's `tapestry-focus-borrow`): hidden keys for a window whose app has the user's
+        // keyboard focus on another of its surfaces (the sibling). Once the user is idle and nothing defers it, the
+        // window's client keyboards are entered on the window, the strokes go out back to back while the window stays
+        // entered, and the sibling is entered again at the end, while tapestry draws the user's window from a snapshot.
+        // Hyprland's own keyboard focus never moves. Any user key, button, scroll or motion ends the borrow at once
+        // (between strokes) or at the end of the stroke under way (their keys are held for it), and the rest of the
+        // keys wait for the user to be idle again.
+        bool                               borrowing = false;
+        bool                               preempted = false; // the user's input came mid-stroke: end the borrow after it
+        std::optional<std::chrono::steady_clock::time_point> borrowQueued; // since the first check that said wait
+        std::chrono::steady_clock::time_point borrowAt;
+        ms                                 borrowHold{0}, borrowGap{0};
+        uint32_t                           borrowKeys = 0; // key events sent in this borrow
+        std::string                        lastWait;
     };
     std::optional<SKeyOp> g_keyOp;
+
+    // Measurements for the focus-borrowing spike: `hyprctl deskpilot borrowstats [reset]`.
+    struct SBorrowStats {
+        uint64_t            borrows = 0, preempts = 0, refusals = 0, waitedOps = 0;
+        std::vector<double> borrowMs, waitMs;
+        std::vector<uint32_t> keysPerBorrow;
+        std::string         lastRefusal;
+    };
+    SBorrowStats g_borrowStats;
     xcb_connection_t*     g_x = nullptr;
 
     // ---- the queue ----
@@ -485,6 +508,16 @@ namespace {
 
 
     std::function<void()> keyboardReplay(std::function<void()> replay);
+    // Ends a focus borrow between strokes, before the user's input is delivered (see SKeyOp::borrowing).
+    void borrowYield(SKeyOp& op);
+    void borrowPreempt() {
+        if (!g_keyOp || !g_keyOp->borrowing)
+            return;
+        if (g_keyOp->inStroke)
+            g_keyOp->preempted = true;
+        else
+            borrowYield(*g_keyOp);
+    }
 
     // A pointer action holds the user's keys only where passing them on would be wrong:
     // - while it has replaced their modifiers on the target client's keyboards (clearPointerMods), since a
@@ -520,6 +553,7 @@ namespace {
     }
 
     void hkOnKeyboardKey(CInputManager* self, const IKeyboard::SKeyEvent& e, SP<IKeyboard> keyboard) {
+        borrowPreempt();
         auto       replay = [self, e, keyboard] { reinterpret_cast<KeyFn>(g_keyHook->m_original)(self, e, keyboard); };
         const bool SEAT   = g_op && !g_op->direct;
         if (SEAT) {
@@ -553,6 +587,7 @@ namespace {
     }
 
     void hkOnKeyboardMod(CInputManager* self, SP<IKeyboard> keyboard) {
+        borrowPreempt();
         auto replay = [self, keyboard] { reinterpret_cast<ModFn>(g_modHook->m_original)(self, keyboard); };
         if (g_op && !g_op->direct && focusOnTargetClient())
             g_op->modsHeld = true;
@@ -582,6 +617,9 @@ namespace {
     std::optional<ms> endStroke(SKeyOp& op);
 
     void hkSetKeyboardFocus(CSeatManager* self, SP<CWLSurfaceResource> surface) {
+        // A borrowed keyboard goes back to the user's surface before Hyprland moves focus from it.
+        if (g_keyOp && g_keyOp->borrowing && !g_keyOp->inStroke)
+            borrowYield(*g_keyOp);
         // Hyprland enters the surface it focuses itself, so a window still entered between strokes is left first.
         // Mid-stroke the change is shielded or deferred instead, and endStroke ends the linger before a deferred one.
         if (g_keyOp && g_keyOp->lingering && !g_keyOp->inStroke && !g_keyOp->agent) {
@@ -592,7 +630,7 @@ namespace {
         if (g_keyOp && g_keyOp->inStroke && !g_keyOp->agent) {
             const auto TARGET = g_keyOp->surface.lock();
             if (g_keyOp->holding || (surface && TARGET && surface->client() == TARGET->client())) {
-                if (!g_keyOp->hidden) {
+                if (!g_keyOp->hidden || g_keyOp->borrowing) {
                     g_keyOp->deferredFocus = surface;
                     return;
                 }
@@ -3189,10 +3227,60 @@ namespace {
             return std::nullopt;
         }
         op.phase = SKeyOp::ENTER;
-        return op.gap;
+        return op.borrowing ? op.borrowGap : op.gap;
     }
 
-    // A window still entered between strokes is left, so its app sees itself unfocused again.
+    // The surface of the window's client that had the user's keyboard focus is entered again, with the keys they hold
+    // and their modifiers.
+    //
+    // The keys come from the keyboards' own pressed sets, not Hyprland's seat-wide list (getKeysFromAllKBs): Hyprland
+    // updates that list only for keys that do not go through an input method's keyboard grab, so a key pressed before
+    // fcitx5 grabs the keyboard and released after stays in it for good, and an enter with it makes the app repeat
+    // the key (Chrome typed Enter over and over).
+    std::vector<uint32_t> physicallyPressed() {
+        std::vector<uint32_t> out;
+        for (const auto& kb : g_pInputManager->m_keyboards) {
+            if (!kb || kb->isVirtual() || !kb->m_enabled)
+                continue;
+            for (uint32_t key = 1; key < 256; ++key) {
+                if (kb->getPressed(key) && !std::ranges::contains(out, key))
+                    out.push_back(key);
+            }
+        }
+        return out;
+    }
+
+    void reenterSibling(SKeyOp& op) {
+        const auto SIBLING = op.sibling.lock();
+        if (!SIBLING)
+            return;
+        wl_array keys;
+        wl_array_init(&keys);
+        const auto PRESSED = physicallyPressed();
+        if (!PRESSED.empty()) {
+            if (auto* data = wl_array_add(&keys, PRESSED.size() * sizeof(uint32_t)))
+                std::ranges::copy(PRESSED, static_cast<uint32_t*>(data));
+        }
+        eachKeyboard(op, [&](auto& keyboard) { kbEnter(keyboard, SIBLING, &keys); }, false);
+        wl_array_release(&keys);
+        sendRealMods(op);
+    }
+
+    std::optional<std::string> borrowBroker(const std::string& args);
+
+    // The user's surface has its keyboards back: the borrow is over.
+    void endBorrow(SKeyOp& op) {
+        if (!std::exchange(op.borrowing, false))
+            return;
+        g_borrowStats.borrowMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - op.borrowAt).count());
+        g_borrowStats.keysPerBorrow.push_back(op.borrowKeys);
+        if (std::exchange(op.preempted, false) || op.next < op.events.size())
+            g_borrowStats.preempts++;
+        borrowBroker("refocused");
+    }
+
+    // A window still entered between strokes is left, so its app sees itself unfocused again. A borrowed one gives the
+    // user's surface its keyboards back.
     void endLinger(SKeyOp& op) {
         if (!std::exchange(op.lingering, false))
             return;
@@ -3200,6 +3288,17 @@ namespace {
         const auto  SURFACE = op.surface.lock();
         eachKeyboard(op, [&](auto& keyboard) { kbLeave(keyboard, SURFACE); }, false);
         restoreKeymap(op);
+        if (op.borrowing) {
+            reenterSibling(op);
+            endBorrow(op);
+        }
+    }
+
+    void borrowYield(SKeyOp& op) {
+        if (op.borrowing && op.lingering && !op.inStroke) {
+            op.preempted = true;
+            endLinger(op);
+        }
     }
 
     // Keys this stroke holds are released and its keyboards left, or given back the user's modifiers if the window
@@ -3216,22 +3315,18 @@ namespace {
             op.lingering = true;
             return endStroke(op);
         }
+        // A borrow keeps the window entered to the next stroke unless the user's input came meanwhile.
+        if (op.borrowing && op.error.empty() && op.next < op.events.size() && !op.preempted && op.heldInput.empty() && !op.deferredFocus) {
+            sendMods(op);
+            op.lingering = true;
+            return endStroke(op);
+        }
         const auto LEFT = op.surface.lock();
         eachKeyboard(op, [&](auto& keyboard) { kbLeave(keyboard, LEFT); }, false);
         restoreKeymap(op);
         op.lingering = false;
-        if (const auto SIBLING = op.sibling.lock()) {
-            wl_array keys;
-            wl_array_init(&keys);
-            const auto& PRESSED = g_pInputManager->getKeysFromAllKBs();
-            if (!PRESSED.empty()) {
-                if (auto* data = wl_array_add(&keys, PRESSED.size() * sizeof(uint32_t)))
-                    std::ranges::copy(PRESSED, static_cast<uint32_t*>(data));
-            }
-            eachKeyboard(op, [&](auto& keyboard) { kbEnter(keyboard, SIBLING, &keys); }, false);
-            wl_array_release(&keys);
-            sendRealMods(op);
-        }
+        reenterSibling(op);
+        endBorrow(op);
         if (!op.x11)
             return endStroke(op);
         const auto FOCUSED = Desktop::focusState()->window();
@@ -3252,13 +3347,42 @@ namespace {
         const bool LAST = op.next >= op.events.size();
         if (PRESS) {
             op.phase = LAST ? SKeyOp::RESTORE : SKeyOp::KEY;
-            return op.hold;
+            return op.borrowing ? op.borrowHold : op.hold;
         }
         op.phase = op.down.empty() || LAST ? SKeyOp::RESTORE : SKeyOp::KEY;
         return std::nullopt;
     }
 
     constexpr auto HIDDEN_KEYS_FOCUSED = "the user's keyboard focus is in this window's app, and hidden keys would take it from there";
+    constexpr auto BORROW_POLL         = ms(20);
+
+    // tapestry's focus-borrowing broker, in-process: its reply, or nothing when tapestry's plugin isn't loaded.
+    std::optional<std::string> borrowBroker(const std::string& args) {
+        auto reply = HyprlandAPI::invokeHyprctlCommand("tapestry-focus-borrow", args);
+        if (reply.empty() || reply.front() != '{')
+            return std::nullopt;
+        return reply;
+    }
+
+    // A string (or, with QUOTED false, a bare) field of a flat JSON object.
+    std::string jsonField(const std::string& json, const std::string& key, bool quoted = true) {
+        const auto NEEDLE = std::format("\"{}\":{}", key, quoted ? "\"" : "");
+        const auto AT     = json.find(NEEDLE);
+        if (AT == std::string::npos)
+            return {};
+        std::string out;
+        for (size_t i = AT + NEEDLE.size(); i < json.size(); ++i) {
+            const char C = json[i];
+            if (quoted && C == '\\' && i + 1 < json.size()) {
+                out += json[++i];
+                continue;
+            }
+            if (quoted ? C == '"' : (C == ',' || C == '}'))
+                break;
+            out += C;
+        }
+        return out;
+    }
 
     // Whether hidden keys would take the user's keyboard focus: it is on the window or on another surface of its app.
     bool userKeyboardIn(const SP<CWLSurfaceResource>& surface) {
@@ -3310,8 +3434,12 @@ namespace {
                 // between other apps sends every keyboard a leave, and keys to a left keyboard are dropped.
                 if (op.lingering) {
                     if (op.surface.lock() == SURFACE &&
-                        (op.agent ? agentStillBound(op, SURFACE) : !(FOCUS && FOCUS->client() == SURFACE->client()) && stillEntered(op, SURFACE))) {
+                        (op.agent       ? agentStillBound(op, SURFACE) :
+                             op.borrowing ? FOCUS && FOCUS == op.sibling.lock() && stillEntered(op, SURFACE) :
+                                            !(FOCUS && FOCUS->client() == SURFACE->client()) && stillEntered(op, SURFACE))) {
                         op.inStroke = true;
+                        // A borrowed keyboard is the user's app's: their keys wait for the stroke to end.
+                        op.holding = op.borrowing;
                         sendMods(op);
                         op.phase = SKeyOp::KEY;
                         return std::nullopt;
@@ -3352,9 +3480,38 @@ namespace {
                     return std::nullopt;
                 }
                 if (op.hidden && userKeyboardIn(SURFACE)) {
-                    op.error = op.next ? std::format("{}; the keys before this stroke were sent", HIDDEN_KEYS_FOCUSED) : HIDDEN_KEYS_FOCUSED;
-                    op.phase = SKeyOp::DONE;
-                    return std::nullopt;
+                    // Ask tapestry whether to borrow the app's keyboard focus for this window (see SKeyOp::borrowing).
+                    const auto NOW = std::chrono::steady_clock::now();
+                    if (!op.borrowQueued)
+                        op.borrowQueued = NOW;
+                    const auto WAITED = std::chrono::duration_cast<std::chrono::milliseconds>(NOW - *op.borrowQueued).count();
+                    const auto REPLY  = borrowBroker(std::format("check 0x{:x} {}", reinterpret_cast<uintptr_t>(WINDOW.get()), WAITED));
+                    const auto VERDICT = REPLY ? jsonField(*REPLY, "verdict") : std::string{};
+                    if (VERDICT == "wait") {
+                        op.lastWait = jsonField(*REPLY, "reason");
+                        return BORROW_POLL;
+                    }
+                    if (VERDICT != "borrow") {
+                        const std::string WHY = VERDICT == "refuse" ? jsonField(*REPLY, "reason") : HIDDEN_KEYS_FOCUSED;
+                        g_borrowStats.refusals++;
+                        g_borrowStats.lastRefusal = WHY;
+                        op.error = op.next ? std::format("{}; the keys before this stroke were sent", WHY) : WHY;
+                        op.code  = "busy";
+                        op.phase = SKeyOp::DONE;
+                        return std::nullopt;
+                    }
+                    if (WAITED > 0)
+                        g_borrowStats.waitedOps++;
+                    g_borrowStats.waitMs.push_back(static_cast<double>(WAITED));
+                    op.borrowQueued.reset();
+                    const auto BEGIN = borrowBroker(std::format("begin 0x{:x}", reinterpret_cast<uintptr_t>(WINDOW.get())));
+                    op.borrowHold = ms(BEGIN ? std::atoi(jsonField(*BEGIN, "hold_ms", false).c_str()) : 0);
+                    op.borrowGap  = ms(BEGIN ? std::atoi(jsonField(*BEGIN, "gap_ms", false).c_str()) : 0);
+                    op.borrowing  = true;
+                    op.preempted  = false;
+                    op.borrowKeys = 0;
+                    op.borrowAt   = std::chrono::steady_clock::now();
+                    g_borrowStats.borrows++;
                 }
                 op.surface       = SURFACE;
                 op.keyboards     = keyboardsOf(SURFACE->client());
@@ -3424,6 +3581,8 @@ namespace {
                 if (EVENT.locks && EVENT.press)
                     setLocks(op, *EVENT.locks);
                 sendKey(op, EVENT.code, EVENT.press);
+                if (op.borrowing)
+                    op.borrowKeys++;
                 if (EVENT.locks && !EVENT.press)
                     setLocks(op, op.locked);
                 if (!op.x11 && !op.agent && op.entered) {
@@ -3867,7 +4026,9 @@ namespace {
         op.gap    = ms(static_cast<int>(*GAP));
         return enqueue([op = std::move(op), text = std::move(text)](uint64_t ticket) mutable -> std::optional<SRefusal> {
             // A hidden paste is refused before the window's client is offered the text, as its keys would be.
-            if (const auto WINDOW = op.window.lock(); op.hidden && WINDOW && userKeyboardIn(WINDOW->wlSurface()->resource()))
+            // Keys may borrow the app's focus when tapestry brokers it (keyStep); a paste never does.
+            if (const auto WINDOW = op.window.lock(); op.hidden && WINDOW && userKeyboardIn(WINDOW->wlSurface()->resource()) &&
+                (text || !borrowBroker("stats")))
                 return HIDDEN_KEYS_FOCUSED;
             if (text) {
                 if (const auto ERROR = offerPaste(op.window.lock(), std::move(*text)))
@@ -4695,6 +4856,22 @@ namespace {
         }
         if (VERB == "keys" || VERB == "paste")
             return keysCommand(args);
+        if (VERB == "borrowstats") {
+            if (args.size() == 3 && args[2] == "reset") {
+                g_borrowStats = {};
+                return IPC::Socket1::SResponse(okReply());
+            }
+            const auto LIST = [](const auto& v) {
+                std::string out = "[";
+                for (size_t i = 0; i < v.size(); ++i)
+                    out += std::format("{}{}", i ? "," : "", v[i]);
+                return out + "]";
+            };
+            return IPC::Socket1::SResponse(std::format(R"({{"ok":true,"borrows":{},"preempts":{},"refusals":{},"waited_ops":{},"borrow_ms":{},"wait_ms":{},"keys_per_borrow":{},"last_refusal":{},"waiting":{}}})",
+                                                       g_borrowStats.borrows, g_borrowStats.preempts, g_borrowStats.refusals, g_borrowStats.waitedOps,
+                                                       LIST(g_borrowStats.borrowMs), LIST(g_borrowStats.waitMs), LIST(g_borrowStats.keysPerBorrow),
+                                                       jsonString(g_borrowStats.lastRefusal), jsonString(g_keyOp && g_keyOp->borrowQueued ? g_keyOp->lastWait : "")));
+        }
         if (VERB == "cursor")
             return cursorCommand(args, agent);
         if (VERB == "agent")
@@ -4723,6 +4900,8 @@ static CFunctionHook* hook(HANDLE handle, const std::string& owner, const std::s
 APICALL EXPORT std::string PLUGIN_API_VERSION() {
     return HYPRLAND_API_VERSION;
 }
+
+std::vector<CHyprSignalListener> g_borrowListeners;
 
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     PHANDLE = handle;
@@ -4772,6 +4951,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     agents::init();
     g_pumpTimer = makeShared<CEventLoopTimer>(std::nullopt, pumpTick, nullptr);
     g_pEventLoopManager->addTimer(g_pumpTimer);
+    // The user's pointer ends a focus borrow too (borrowPreempt).
+    g_borrowListeners.push_back(Event::bus()->m_events.input.mouse.move.listen([](Vector2D, Event::SCallbackInfo&) { borrowPreempt(); }));
+    g_borrowListeners.push_back(Event::bus()->m_events.input.mouse.button.listen([](IPointer::SButtonEvent, Event::SCallbackInfo&) { borrowPreempt(); }));
+    g_borrowListeners.push_back(Event::bus()->m_events.input.mouse.axis.listen([](IPointer::SAxisEvent, Event::SCallbackInfo&) { borrowPreempt(); }));
 
     g_popupLogger = wl_display_add_protocol_logger(g_pCompositor->m_wlDisplay, popupRequest, nullptr);
     if (!g_popupLogger)
@@ -4782,6 +4965,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
 // The running action is ended and the user's pointer and focus put back; everything queued or waiting is answered.
 APICALL EXPORT void PLUGIN_EXIT() {
+    g_borrowListeners.clear();
     const auto UNLOADED = errorReply("the deskpilot plugin was unloaded", "unavailable");
     for (auto& queued : g_queue)
         complete(queued.ticket, UNLOADED);
