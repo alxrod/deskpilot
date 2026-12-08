@@ -78,6 +78,26 @@
 // ignores the offer and pastes its own copy, which is the user's clipboard, until its source is cancelled, and
 // cancelling it would destroy the user's clipboard.
 //
+// FOCUS BORROWING. When tapestry's plugin is loaded (`hyprctl tapestry-focus-borrow`), hidden keys, pastes and clicks
+// for a window of the app the user is in are not refused: they wait until tapestry says the user is idle and nothing
+// defers it (a menu or popup open in the app, an input method composing, a held key or button, a per-app policy), then
+// borrow the app's focus without moving Hyprland's: the app's own wl_keyboard (or wl_pointer) enters the window, the
+// action goes out back to back, and the surface the user was on is entered again, with the keys they hold, while
+// tapestry draws the user's window from a snapshot. Any user key, button, scroll or motion ends a key borrow at once
+// between strokes, or at the end of the stroke under way, whose user input is held and replayed after it; the rest
+// waits for the next idle moment. A click borrows for one event-loop turn: its whole path, waits dropped. Keys wait for
+// the app's ack every so many events (tapestry's ack_every), a chord's on every event.
+//
+// A borrowed paste offers its text to the app alone only once the borrow begins, and takes it back once the app has
+// read it for the chord and drawn a frame (or after PASTE_LAND_MAX), holding the user's input until then. When the app
+// owns the user's clipboard it pastes its own copy whatever it is offered, so the clipboard is first read in every type
+// it offers, byte for byte, and served again from the plugin (CSavedSelection); the primary selection is not touched.
+//
+// `hyprctl deskpilot ime <window> hidden <file> <hold-ms> <gap-ms> <txn|none> <event>...` commits the file's text in
+// one text-input-v3 commit_string while borrowing (the events, a modifier tap, carry the borrow): the app's text-input
+// is moved to the window and the text goes once the app enables it. Chrome and Electron bind text-input-v3 only with
+// --enable-wayland-ime. `hyprctl deskpilot borrowstats [reset]` reports the borrows so far.
+//
 // A key sequence too long for one hyprctl request is sent ahead in parts with `hyprctl deskpilot stage <txn>
 // <event>...`, and the `keys` or `paste` request naming <txn> queues all of it as one action.
 //
@@ -90,6 +110,7 @@
 // reply after five seconds. Replies are JSON. `hyprctl deskpilot status` reports the plugin's version and queue.
 
 #include <hyprland/src/protocols/PrimarySelection.hpp>
+#include <hyprland/src/protocols/TextInputV3.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 
 #include <hyprland/src/Compositor.hpp>
@@ -305,6 +326,13 @@ namespace {
         // What kind of failure `error` is, a word a program reads: covered (another window or layer is over the point),
         // gone (the window or surface went away), unavailable (the plugin was unloaded) or refused (anything else).
         std::string                        code = "refused";
+        // Pointer focus borrowing (see SKeyOp::borrowing): the user's pointer is on another surface of this app. Once
+        // they are idle the whole path runs in one event-loop turn, its waits (hover dwell) dropped: the client's pointer
+        // enters the window at the first point, gets the presses, and enters the user's surface again where their
+        // pointer is, before any of their input is read.
+        bool                               borrowing = false;
+        std::optional<std::chrono::steady_clock::time_point> borrowQueued;
+        std::chrono::steady_clock::time_point borrowAt;
     };
 
     CFunctionHook*     g_moveHook     = nullptr;
@@ -323,7 +351,7 @@ namespace {
     bool               g_gliding = false; // a SHOWN action waits for the agent cursor to land
 
     struct SKeyOp {
-        enum ePhase { ENTER, AWAIT_FOCUS, KEY, AWAIT_KEY, AWAIT_CLIENT, RESTORE, AWAIT_RESTORE, DONE } phase = ENTER;
+        enum ePhase { ENTER, AWAIT_FOCUS, KEY, AWAIT_KEY, AWAIT_CLIENT, RESTORE, AWAIT_RESTORE, PASTE_LAND, DONE } phase = ENTER;
         PHLWINDOWREF                       window;
         WP<CWLSurfaceResource>             surface;
         bool                               x11 = false;
@@ -387,6 +415,21 @@ namespace {
         std::optional<std::chrono::steady_clock::time_point> borrowQueued; // since the first check that said wait
         std::chrono::steady_clock::time_point borrowAt;
         ms                                 borrowHold{0}, borrowGap{0};
+        uint32_t                           ackEvery = 1;
+        // A paste that borrows: its text is offered to the window's client only once the borrow begins, and taken back
+        // as soon as the borrow ends (see CSavedSelection for an app that owns the user's clipboard).
+        std::optional<std::string>         pasteText;
+        bool                               pasteOffered = false;
+        // After a borrowed paste's chord the window keeps the keyboard and the offer, with the user's input held,
+        // until the app has read the offer and drawn a frame after that (or PASTE_LAND_MAX).
+        bool                               pasteLanded = false;
+        uint32_t                           commitsAfterRead = 0; // frames drawn after a read the chord asked for finished
+        CHyprSignalListener                pasteCommit;
+        // An IME commit (`deskpilot ime`): the text goes to the window in one text-input-v3 commit_string while the
+        // borrow holds the app's keyboard, after the app's text-input is moved to the window and the app enables it.
+        std::optional<std::string>         imeText;
+        bool                               imeEntered = false, imeCommitted = false;
+        std::chrono::steady_clock::time_point imeDeadline; // a borrow waits for the client's ack every this many key events, and at the end
         uint32_t                           borrowKeys = 0; // key events sent in this borrow
         std::string                        lastWait;
     };
@@ -394,7 +437,8 @@ namespace {
 
     // Measurements for the focus-borrowing spike: `hyprctl deskpilot borrowstats [reset]`.
     struct SBorrowStats {
-        uint64_t            borrows = 0, preempts = 0, refusals = 0, waitedOps = 0;
+        uint64_t            borrows = 0, preempts = 0, refusals = 0, waitedOps = 0, clipboardTakeovers = 0, pointerBorrows = 0;
+        std::vector<double> pointerBorrowMs;
         std::vector<double> borrowMs, waitMs;
         std::vector<uint32_t> keysPerBorrow;
         std::string         lastRefusal;
@@ -1684,6 +1728,9 @@ namespace {
     void clearPointerMods(SOp& op);
     void restorePointerMods(SOp& op);
 
+    void              endPointerBorrow(SOp& op);
+    std::optional<ms> pointerBorrowGate();
+
     void finish() {
         SInputOwner agent;
         auto        op = std::move(*g_op);
@@ -1702,7 +1749,10 @@ namespace {
             // Every button it still holds goes up, and the client's pointer leaves its window.
             for (const auto BUTTON : op.down)
                 hiddenButton(op, BUTTON, WL_POINTER_BUTTON_STATE_RELEASED);
-            hiddenLeave(op);
+            if (op.borrowing)
+                endPointerBorrow(op);
+            else
+                hiddenLeave(op);
             pumpFrames(Desktop::viewState()->query().selector(std::format("address:0x{:x}", op.window)).runWindow());
         } else {
             for (const auto BUTTON : op.down) {
@@ -1737,6 +1787,20 @@ namespace {
         if (!g_op)
             return;
         SInputOwner agent;
+        if (g_op->error.empty() && g_op->next < g_op->steps.size()) {
+            if (const auto WAIT = pointerBorrowGate()) {
+                g_op->timer->updateTimeout(*WAIT);
+                return;
+            }
+            // A borrowed path runs whole, now: warp to its first point, its presses and releases in this turn.
+            if (g_op->borrowing) {
+                while (g_op && g_op->error.empty() && g_op->next < g_op->steps.size())
+                    g_op->steps[g_op->next++].run();
+                if (g_op)
+                    finish();
+                return;
+            }
+        }
         if (!g_op->error.empty() || g_op->next >= g_op->steps.size()) {
             finish();
             return;
@@ -2370,7 +2434,7 @@ namespace {
             op.code  = "gone";
             return false;
         }
-        if (const auto USER = g_pSeatManager->m_state.pointerFocus.lock(); !op.agentSeat && USER && USER->client() == SURFACE->client()) {
+        if (const auto USER = g_pSeatManager->m_state.pointerFocus.lock(); !op.agentSeat && !op.borrowing && USER && USER->client() == SURFACE->client()) {
             op.error = "the user's pointer is on another window of this app, and hidden input would take it from there";
             return false;
         }
@@ -2751,6 +2815,17 @@ namespace {
     struct SDataDevices { friend constexpr auto member(SDataDevices); };
     template struct SAccess<&CWLDataDeviceProtocol::m_devices, SDataDevices>;
 
+    // Spike trace of one borrowed paste: ms since the offer of each read the client asked for and finished, the chord's
+    // ack, and the window's commits.
+    std::chrono::steady_clock::time_point g_pasteT0;
+    std::string                           g_pasteTrace;
+    void pasteTrace(const std::string& what) {
+        if (g_pasteTrace.size() > 4000)
+            return;
+        g_pasteTrace += std::format("{}{}@{:.1f}", g_pasteTrace.empty() ? "" : " ", what,
+                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_pasteT0).count());
+    }
+
     class CPasteSource;
     struct SPaste {
         SP<CPasteSource>       source;
@@ -2779,6 +2854,7 @@ namespace {
             return {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"};
         }
         void send(const std::string&, Hyprutils::OS::CFileDescriptor fd) override {
+            pasteTrace("read");
             auto* write = new SWrite{.source = this, .fd = std::move(fd)};
             fcntl(write->fd.get(), F_SETFL, fcntl(write->fd.get(), F_GETFL) | O_NONBLOCK);
             write->event = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, write->fd.get(), WL_EVENT_WRITABLE, onWritable, write);
@@ -2809,6 +2885,7 @@ namespace {
                     break;
                 write->written += N;
             }
+            pasteTrace(std::format("wrote{}", write->written));
             std::erase(write->source->m_writes, write);
             wl_event_source_remove(write->event);
             delete write;
@@ -2825,6 +2902,7 @@ namespace {
     // tells when a client is done with it, and taking it back after the first read left Chrome with an empty
     // clipboard by the time its chord arrived, so the offer lasts this long.
     constexpr auto PASTE_WAIT = std::chrono::seconds(10);
+    constexpr auto PASTE_LAND_MAX = std::chrono::milliseconds(500);
 
     // The window's client sees the clipboard it would have without the paste: the user's, if it has keyboard focus,
     // and none otherwise, since Hyprland offers the clipboard only to the focused client.
@@ -2883,6 +2961,169 @@ namespace {
             ((*PROTO::data).*member(SSendSelection{}))(device, g_paste->source);
         }
         return std::nullopt;
+    }
+
+    // ---- the user's clipboard, saved byte for byte ----
+    //
+    // A client that owns the user's clipboard (the user copied in it) pastes its own copy, whatever it is offered. For
+    // a borrowed paste into such an app, the clipboard is read in every type it offers, byte for byte, and set again as
+    // a source of the plugin's: the app's own source is cancelled, so it reads the offer, and the user's clipboard is
+    // the same bytes in the same types, now served by the compositor. The primary selection is never touched. A copy
+    // the user makes meanwhile replaces it as any copy does.
+    class CSavedSelection : public IDataSource {
+      public:
+        std::vector<std::pair<std::string, std::string>> data; // mime, bytes, in the order the owner offered them
+        ~CSavedSelection() override {
+            for (auto* write : m_writes) {
+                wl_event_source_remove(write->event);
+                delete write;
+            }
+        }
+        std::vector<std::string> mimes() override {
+            std::vector<std::string> out;
+            for (const auto& entry : data)
+                out.push_back(entry.first);
+            return out;
+        }
+        void send(const std::string& mime, Hyprutils::OS::CFileDescriptor fd) override {
+            const auto IT = std::ranges::find_if(data, [&](const auto& entry) { return entry.first == mime; });
+            if (IT == data.end())
+                return;
+            auto* write = new SWrite{.source = this, .bytes = &IT->second, .fd = std::move(fd)};
+            fcntl(write->fd.get(), F_SETFL, fcntl(write->fd.get(), F_GETFL) | O_NONBLOCK);
+            write->event = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, write->fd.get(), WL_EVENT_WRITABLE, onWritable, write);
+            m_writes.push_back(write);
+        }
+        void accepted(const std::string&) override {}
+        void cancelled() override {}
+        void error(uint32_t, const std::string&) override {}
+
+      private:
+        struct SWrite {
+            CSavedSelection*               source = nullptr;
+            const std::string*             bytes  = nullptr;
+            Hyprutils::OS::CFileDescriptor fd;
+            size_t                         written = 0;
+            wl_event_source*               event   = nullptr;
+        };
+        static int onWritable(int, uint32_t mask, void* ptr) {
+            auto* write = static_cast<SWrite*>(ptr);
+            while (!(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) && write->written < write->bytes->size()) {
+                const auto N = ::write(write->fd.get(), write->bytes->data() + write->written, write->bytes->size() - write->written);
+                if (N < 0 && errno == EINTR)
+                    continue;
+                if (N < 0 && errno == EAGAIN)
+                    return 0;
+                if (N <= 0)
+                    break;
+                write->written += N;
+            }
+            std::erase(write->source->m_writes, write);
+            wl_event_source_remove(write->event);
+            delete write;
+            return 0;
+        }
+        std::vector<SWrite*> m_writes;
+    };
+
+    // A save in progress: one read per type, from the current owner.
+    struct SSaveRead {
+        std::string                    mime;
+        Hyprutils::OS::CFileDescriptor fd;
+        wl_event_source*               event = nullptr;
+        bool                           done  = false;
+    };
+    struct SSaving {
+        WP<IDataSource>                         from;
+        SP<CSavedSelection>                     saved;
+        std::vector<std::unique_ptr<SSaveRead>> reads;
+        std::chrono::steady_clock::time_point   deadline;
+        bool                                    failed = false;
+    };
+    std::optional<SSaving> g_saving;
+    SP<CSavedSelection>    g_savedSelection; // the user's clipboard, while the plugin serves it
+
+    void endSaving() {
+        if (!g_saving)
+            return;
+        for (auto& read : g_saving->reads)
+            if (read->event)
+                wl_event_source_remove(read->event);
+        g_saving.reset();
+    }
+
+    int onSavedReadable(int fd, uint32_t mask, void* ptr) {
+        auto* read = static_cast<SSaveRead*>(ptr);
+        if (!g_saving)
+            return 0;
+        auto& bytes = std::ranges::find_if(g_saving->saved->data, [&](const auto& entry) { return entry.first == read->mime; })->second;
+        char  buf[65536];
+        while (true) {
+            const auto N = ::read(fd, buf, sizeof(buf));
+            if (N > 0) {
+                bytes.append(buf, N);
+                continue;
+            }
+            if (N < 0 && errno == EINTR)
+                continue;
+            if (N < 0 && errno == EAGAIN && !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)))
+                return 0;
+            if (N < 0 && errno != EAGAIN)
+                g_saving->failed = true;
+            break;
+        }
+        read->done = true;
+        wl_event_source_remove(read->event);
+        read->event = nullptr;
+        return 0;
+    }
+
+    // Starts or continues saving the user's clipboard: true once it is served from the saved copy, nullopt while the
+    // reads run, false with `why` when it could not be saved.
+    std::optional<bool> takeOverClipboard(std::string& why) {
+        const auto CURRENT = g_pSeatManager->m_selection.currentSelection.lock();
+        if (!CURRENT)
+            return true; // nothing to keep
+        if (g_saving && g_saving->from.lock() != CURRENT)
+            endSaving(); // the user copied meanwhile: save that instead
+        if (!g_saving) {
+            g_saving.emplace();
+            g_saving->from     = CURRENT;
+            g_saving->saved    = makeShared<CSavedSelection>();
+            g_saving->deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            for (const auto& mime : CURRENT->mimes()) {
+                int fds[2];
+                if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+                    why = "could not open a pipe to save the user's clipboard";
+                    endSaving();
+                    return false;
+                }
+                g_saving->saved->data.emplace_back(mime, std::string{});
+                auto read   = std::make_unique<SSaveRead>();
+                read->mime  = mime;
+                read->fd    = Hyprutils::OS::CFileDescriptor{fds[0]};
+                read->event = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, fds[0], WL_EVENT_READABLE, onSavedReadable, read.get());
+                g_saving->reads.push_back(std::move(read));
+                CURRENT->send(mime, Hyprutils::OS::CFileDescriptor{fds[1]});
+            }
+        }
+        if (g_saving->failed) {
+            why = "reading the user's clipboard failed";
+            endSaving();
+            return false;
+        }
+        if (!std::ranges::all_of(g_saving->reads, [](const auto& read) { return read->done; })) {
+            if (std::chrono::steady_clock::now() > g_saving->deadline) {
+                why = "the app that owns the user's clipboard did not hand it over within 2 s";
+                endSaving();
+                return false;
+            }
+            return std::nullopt;
+        }
+        g_savedSelection = g_saving->saved;
+        endSaving();
+        g_pSeatManager->setCurrentSelection(g_savedSelection);
+        return true;
     }
 
     // Selection protocols accept an input serial but Hyprland does not validate it. Agent events deliberately
@@ -3256,7 +3497,14 @@ namespace {
             return;
         wl_array keys;
         wl_array_init(&keys);
-        const auto PRESSED = physicallyPressed();
+        // Keys the client was told are down and still are: Hyprland's list holds only delivered keys (a press held
+        // for replay is not in it yet, and must reach the client as a press, or Chrome drops it as already down),
+        // and the keyboards' own sets drop the stale ones.
+        const auto PHYSICAL = physicallyPressed();
+        std::vector<uint32_t> PRESSED;
+        for (const auto key : g_pInputManager->getKeysFromAllKBs())
+            if (std::ranges::contains(PHYSICAL, key))
+                PRESSED.push_back(key);
         if (!PRESSED.empty()) {
             if (auto* data = wl_array_add(&keys, PRESSED.size() * sizeof(uint32_t)))
                 std::ranges::copy(PRESSED, static_cast<uint32_t*>(data));
@@ -3267,6 +3515,7 @@ namespace {
     }
 
     std::optional<std::string> borrowBroker(const std::string& args);
+    void                       imeRestore(SKeyOp& op);
 
     // The user's surface has its keyboards back: the borrow is over.
     void endBorrow(SKeyOp& op) {
@@ -3276,6 +3525,12 @@ namespace {
         g_borrowStats.keysPerBorrow.push_back(op.borrowKeys);
         if (std::exchange(op.preempted, false) || op.next < op.events.size())
             g_borrowStats.preempts++;
+        imeRestore(op);
+        // The paste's offer goes as soon as the app has the chord: the user's own paste after this gets their clipboard.
+        if (op.pasteOffered && op.next >= op.events.size()) {
+            restorePaste();
+            op.pasteOffered = false;
+        }
         borrowBroker("refocused");
     }
 
@@ -3306,6 +3561,24 @@ namespace {
     // to the X window Hyprland has focused.
     std::optional<ms> restoreStroke(SKeyOp& op) {
         releaseAll(op);
+        if (op.borrowing && op.pasteOffered && !op.pasteLanded && op.error.empty() && op.next >= op.events.size()) {
+            pasteTrace("chord");
+            op.commitsAfterRead = 0;
+            if (const auto SURFACE = op.surface.lock())
+                op.pasteCommit = SURFACE->m_events.commit.listen([] {
+                    if (g_keyOp && g_keyOp->phase == SKeyOp::PASTE_LAND) {
+                        pasteTrace("commit");
+                        // Chrome reads the offer when it is made and again for the paste: a write finished after the chord.
+                        const auto CHORD = g_pasteTrace.find("chord");
+                        if (CHORD != std::string::npos && g_pasteTrace.find("wrote", CHORD) != std::string::npos)
+                            g_keyOp->commitsAfterRead++;
+                    }
+                });
+            pumpFrames(op.window.lock());
+            op.phase    = SKeyOp::PASTE_LAND;
+            op.deadline = std::chrono::steady_clock::now() + PASTE_LAND_MAX;
+            return X_POLL;
+        }
         if (!op.entered) {
             sendRealMods(op);
             return endStroke(op);
@@ -3382,6 +3655,122 @@ namespace {
             out += C;
         }
         return out;
+    }
+
+    // The user's pointer goes back to their surface, at their position, with a frame.
+    void endPointerBorrow(SOp& op) {
+        const auto SURFACE = op.surface.lock();
+        eachPointer(op, [&](auto& pointer) {
+            sendLeave(pointer, SURFACE);
+            sendFrame(pointer);
+        });
+        const auto USER = g_pSeatManager->m_state.pointerFocus.lock();
+        const auto LOCAL = localOn(USER, g_pInputManager->getMouseCoordsInternal());
+        if (USER && LOCAL) {
+            for (const auto& weak : op.pointers) {
+                if (const auto POINTER = weak.lock(); POINTER && SURFACE && USER->client() == SURFACE->client()) {
+                    POINTER->sendEnter(USER, *LOCAL);
+                    POINTER->sendFrame();
+                }
+            }
+        }
+        op.borrowing = false;
+        g_borrowStats.pointerBorrowMs.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - op.borrowAt).count());
+        borrowBroker("refocused");
+    }
+
+    // Whether a hidden action waits to borrow the app's pointer: nullopt to go on, else how long to wait.
+    std::optional<ms> pointerBorrowGate() {
+        auto& op = *g_op;
+        if (op.next != 0 || !op.direct || op.agentSeat || op.borrowing)
+            return std::nullopt;
+        const auto WINDOW = windowOf(op);
+        const auto USER   = g_pSeatManager->m_state.pointerFocus.lock();
+        const auto MINE   = WINDOW && WINDOW->wlSurface() && WINDOW->wlSurface()->resource() ? WINDOW->wlSurface()->resource()->client() : nullptr;
+        if (!MINE || !USER || USER->client() != MINE)
+            return std::nullopt;
+        const auto NOW = std::chrono::steady_clock::now();
+        if (!op.borrowQueued)
+            op.borrowQueued = NOW;
+        const auto WAITED = std::chrono::duration_cast<std::chrono::milliseconds>(NOW - *op.borrowQueued).count();
+        const auto REPLY  = borrowBroker(std::format("check 0x{:x} {}", reinterpret_cast<uintptr_t>(WINDOW.get()), WAITED));
+        const auto VERDICT = REPLY ? jsonField(*REPLY, "verdict") : std::string{};
+        if (VERDICT == "wait")
+            return BORROW_POLL;
+        if (VERDICT != "borrow") {
+            op.error = VERDICT == "refuse" ? jsonField(*REPLY, "reason") : "the user's pointer is on another window of this app, and hidden input would take it from there";
+            return std::nullopt;
+        }
+        borrowBroker(std::format("begin 0x{:x}", reinterpret_cast<uintptr_t>(WINDOW.get())));
+        op.borrowing = true;
+        op.borrowAt  = std::chrono::steady_clock::now();
+        g_borrowStats.pointerBorrows++;
+        return std::nullopt;
+    }
+
+    struct STextInputs { friend constexpr auto member(STextInputs); };
+    template struct SAccess<&CTextInputV3Protocol::m_textInputs, STextInputs>;
+
+    std::vector<SP<CTextInputV3>> textInputsOf(wl_client* client) {
+        std::vector<SP<CTextInputV3>> out;
+        if (!PROTO::textInputV3)
+            return out;
+        for (const auto& ti : (*PROTO::textInputV3).*member(STextInputs{}))
+            if (ti && ti->good() && ti->client() == client)
+                out.push_back(ti);
+        return out;
+    }
+
+    // The app's text-input goes back to the user's surface.
+    void imeRestore(SKeyOp& op) {
+        if (!std::exchange(op.imeEntered, false))
+            return;
+        const auto SURFACE = op.surface.lock();
+        const auto SIBLING = op.sibling.lock();
+        if (!SURFACE)
+            return;
+        for (const auto& ti : textInputsOf(SURFACE->client())) {
+            ti->leave(SURFACE);
+            if (SIBLING)
+                ti->enter(SIBLING);
+        }
+    }
+
+    // Before a borrow's keys: the commit, once the app has enabled text input on the window. nullopt to go on.
+    std::optional<ms> imeStep(SKeyOp& op) {
+        if (!op.imeText || op.imeCommitted)
+            return std::nullopt;
+        const auto SURFACE = op.surface.lock();
+        if (!SURFACE)
+            return std::nullopt;
+        const auto INPUTS = textInputsOf(SURFACE->client());
+        if (INPUTS.empty()) {
+            op.error = "the window's app has no text-input-v3 (Chrome and Electron bind it only with --enable-wayland-ime)";
+            return std::nullopt;
+        }
+        if (!op.imeEntered) {
+            const auto SIBLING = op.sibling.lock();
+            for (const auto& ti : INPUTS) {
+                if (SIBLING)
+                    ti->leave(SIBLING);
+                ti->enter(SURFACE);
+            }
+            op.imeEntered  = true;
+            op.imeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            return X_POLL;
+        }
+        const auto ENABLED = std::ranges::find_if(INPUTS, [](const auto& ti) { return ti->m_current.enabled.value; });
+        if (ENABLED == INPUTS.end()) {
+            if (std::chrono::steady_clock::now() < op.imeDeadline)
+                return X_POLL;
+            op.error = "the window's app did not enable text input on the window within 1 s";
+            return std::nullopt;
+        }
+        (*ENABLED)->commitString(*op.imeText);
+        (*ENABLED)->sendDone();
+        op.imeCommitted = true;
+        op.imeText.reset();
+        return std::nullopt;
     }
 
     // Whether hidden keys would take the user's keyboard focus: it is on the window or on another surface of its app.
@@ -3487,6 +3876,10 @@ namespace {
                     const auto WAITED = std::chrono::duration_cast<std::chrono::milliseconds>(NOW - *op.borrowQueued).count();
                     const auto REPLY  = borrowBroker(std::format("check 0x{:x} {}", reinterpret_cast<uintptr_t>(WINDOW.get()), WAITED));
                     const auto VERDICT = REPLY ? jsonField(*REPLY, "verdict") : std::string{};
+                    if (VERDICT == "borrow" && FOCUS == SURFACE) {
+                        op.lastWait = "window: the user is in this window";
+                        return BORROW_POLL;
+                    }
                     if (VERDICT == "wait") {
                         op.lastWait = jsonField(*REPLY, "reason");
                         return BORROW_POLL;
@@ -3500,6 +3893,30 @@ namespace {
                         op.phase = SKeyOp::DONE;
                         return std::nullopt;
                     }
+                    if (op.pasteText && !op.pasteOffered) {
+                        std::string why;
+                        if (ownsSelection(SURFACE->client())) {
+                            const auto TAKEN = takeOverClipboard(why);
+                            if (!TAKEN)
+                                return X_POLL;
+                            if (!*TAKEN) {
+                                op.error = why;
+                                op.phase = SKeyOp::DONE;
+                                return std::nullopt;
+                            }
+                            g_borrowStats.clipboardTakeovers++;
+                        }
+                        g_pasteT0    = std::chrono::steady_clock::now();
+                        g_pasteTrace.clear();
+                        if (const auto ERROR = offerPaste(WINDOW, std::move(*op.pasteText))) {
+                            op.error = ERROR->why;
+                            op.code  = ERROR->code;
+                            op.phase = SKeyOp::DONE;
+                            return std::nullopt;
+                        }
+                        op.pasteText.reset();
+                        op.pasteOffered = true;
+                    }
                     if (WAITED > 0)
                         g_borrowStats.waitedOps++;
                     g_borrowStats.waitMs.push_back(static_cast<double>(WAITED));
@@ -3507,6 +3924,7 @@ namespace {
                     const auto BEGIN = borrowBroker(std::format("begin 0x{:x}", reinterpret_cast<uintptr_t>(WINDOW.get())));
                     op.borrowHold = ms(BEGIN ? std::atoi(jsonField(*BEGIN, "hold_ms", false).c_str()) : 0);
                     op.borrowGap  = ms(BEGIN ? std::atoi(jsonField(*BEGIN, "gap_ms", false).c_str()) : 0);
+                    op.ackEvery   = std::max(1, BEGIN ? std::atoi(jsonField(*BEGIN, "ack_every", false).c_str()) : 1);
                     op.borrowing  = true;
                     op.preempted  = false;
                     op.borrowKeys = 0;
@@ -3577,6 +3995,13 @@ namespace {
                     op.code  = "stale";
                     return restoreStroke(op);
                 }
+                if (op.borrowing && op.imeText && !op.imeCommitted) {
+                    const auto WAIT = imeStep(op);
+                    if (!op.error.empty())
+                        return restoreStroke(op);
+                    if (WAIT)
+                        return WAIT;
+                }
                 const auto EVENT = op.events[op.next];
                 if (EVENT.locks && EVENT.press)
                     setLocks(op, *EVENT.locks);
@@ -3585,7 +4010,11 @@ namespace {
                     op.borrowKeys++;
                 if (EVENT.locks && !EVENT.press)
                     setLocks(op, op.locked);
-                if (!op.x11 && !op.agent && op.entered) {
+                // A chord (a paste's, an IME's) keeps an ack per event: Chromium drops a shortcut whose whole chord arrives
+                // in one batch with the leave.
+                const bool SKIP_ACK = op.borrowing && op.ackEvery > 1 && !op.pasteOffered && !op.imeCommitted &&
+                    op.borrowKeys % op.ackEvery != 0 && op.next + 1 < op.events.size();
+                if (!op.x11 && !op.agent && op.entered && !SKIP_ACK) {
                     if (!clientBarrier(op)) {
                         op.error = "the window has no protocol acknowledgement for keyboard events";
                         return restoreStroke(op);
@@ -3624,6 +4053,15 @@ namespace {
                 }
                 return X_POLL;
             case SKeyOp::RESTORE: return restoreStroke(op);
+            case SKeyOp::PASTE_LAND:
+                if (op.commitsAfterRead >= 1 || EXPIRED) {
+                    pasteTrace(EXPIRED ? "expired" : "landed");
+                    op.pasteLanded = true;
+                    op.pasteCommit.reset();
+                    return restoreStroke(op);
+                }
+                pumpFrames(op.window.lock());
+                return X_POLL;
             case SKeyOp::AWAIT_RESTORE:
                 if (op.restoreXid ? xFocus() == op.restoreXid : xFocus() != op.xid)
                     return endStroke(op);
@@ -3979,7 +4417,8 @@ namespace {
     // with the same words after the file, which offers the file's text as the window's clipboard just before the keys
     // (its paste chord) are sent.
     IPC::Socket1::SResponse keysCommand(const std::vector<std::string>& args) {
-        const bool   PASTE = args[1] == "paste";
+        const bool   IME   = args[1] == "ime";
+        const bool   PASTE = args[1] == "paste" || IME;
         const size_t AT    = PASTE ? 5 : 4; // where <hold-ms> is
         if (args.size() < AT + 3 || (args[3] != "plain" && args[3] != "hidden" && args[3] != "agent" && args[3] != "agent-hidden"))
             return refuse(PASTE ? "usage: deskpilot paste <window> <plain|hidden> <file> <hold-ms> <gap-ms> <txn|none> <key event>..." :
@@ -4024,12 +4463,24 @@ namespace {
         op.agent  = AGENT;
         op.hold   = ms(static_cast<int>(*HOLD));
         op.gap    = ms(static_cast<int>(*GAP));
-        return enqueue([op = std::move(op), text = std::move(text)](uint64_t ticket) mutable -> std::optional<SRefusal> {
+        return enqueue([op = std::move(op), text = std::move(text), IME](uint64_t ticket) mutable -> std::optional<SRefusal> {
             // A hidden paste is refused before the window's client is offered the text, as its keys would be.
             // Keys may borrow the app's focus when tapestry brokers it (keyStep); a paste never does.
-            if (const auto WINDOW = op.window.lock(); op.hidden && WINDOW && userKeyboardIn(WINDOW->wlSurface()->resource()) &&
-                (text || !borrowBroker("stats")))
-                return HIDDEN_KEYS_FOCUSED;
+            if (IME) {
+                // Only while borrowing: the text goes in with the borrow's keys (a modifier tap is enough).
+                if (const auto WINDOW = op.window.lock(); !(op.hidden && WINDOW && userKeyboardIn(WINDOW->wlSurface()->resource())))
+                    return SRefusal{"an IME commit is sent only while borrowing the app's focus from the user"};
+                op.imeText = std::move(text);
+                text.reset();
+            }
+            if (const auto WINDOW = op.window.lock(); op.hidden && WINDOW && userKeyboardIn(WINDOW->wlSurface()->resource())) {
+                if (!borrowBroker("stats"))
+                    return HIDDEN_KEYS_FOCUSED;
+                // A borrowed paste offers its text only once the borrow begins (keyStep), so the user's own paste
+                // while it waits still gets their clipboard.
+                op.pasteText = std::move(text);
+                text.reset();
+            }
             if (text) {
                 if (const auto ERROR = offerPaste(op.window.lock(), std::move(*text)))
                     return ERROR;
@@ -4854,7 +5305,7 @@ namespace {
             }
             return IPC::Socket1::SResponse(okReply());
         }
-        if (VERB == "keys" || VERB == "paste")
+        if (VERB == "keys" || VERB == "paste" || VERB == "ime")
             return keysCommand(args);
         if (VERB == "borrowstats") {
             if (args.size() == 3 && args[2] == "reset") {
@@ -4867,9 +5318,9 @@ namespace {
                     out += std::format("{}{}", i ? "," : "", v[i]);
                 return out + "]";
             };
-            return IPC::Socket1::SResponse(std::format(R"({{"ok":true,"borrows":{},"preempts":{},"refusals":{},"waited_ops":{},"borrow_ms":{},"wait_ms":{},"keys_per_borrow":{},"last_refusal":{},"waiting":{}}})",
+            return IPC::Socket1::SResponse(std::format(R"({{"ok":true,"borrows":{},"preempts":{},"refusals":{},"waited_ops":{},"borrow_ms":{},"wait_ms":{},"keys_per_borrow":{},"paste_trace":{},"clipboard_takeovers":{},"pointer_borrows":{},"pointer_borrow_ms":{},"last_refusal":{},"waiting":{}}})",
                                                        g_borrowStats.borrows, g_borrowStats.preempts, g_borrowStats.refusals, g_borrowStats.waitedOps,
-                                                       LIST(g_borrowStats.borrowMs), LIST(g_borrowStats.waitMs), LIST(g_borrowStats.keysPerBorrow),
+                                                       LIST(g_borrowStats.borrowMs), LIST(g_borrowStats.waitMs), LIST(g_borrowStats.keysPerBorrow), jsonString(g_pasteTrace), g_borrowStats.clipboardTakeovers, g_borrowStats.pointerBorrows, LIST(g_borrowStats.pointerBorrowMs),
                                                        jsonString(g_borrowStats.lastRefusal), jsonString(g_keyOp && g_keyOp->borrowQueued ? g_keyOp->lastWait : "")));
         }
         if (VERB == "cursor")
@@ -4991,6 +5442,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     if (g_popupLogger)
         wl_protocol_logger_destroy(std::exchange(g_popupLogger, nullptr));
     g_popupGrab.reset();
+    endSaving();
     selectionGuards(false);
     stopAgentSeat();
     agents::shutdown();
