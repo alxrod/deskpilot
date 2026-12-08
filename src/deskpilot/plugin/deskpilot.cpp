@@ -351,7 +351,7 @@ namespace {
     bool               g_gliding = false; // a SHOWN action waits for the agent cursor to land
 
     struct SKeyOp {
-        enum ePhase { ENTER, AWAIT_FOCUS, KEY, AWAIT_KEY, AWAIT_CLIENT, RESTORE, AWAIT_RESTORE, PASTE_LAND, DONE } phase = ENTER;
+        enum ePhase { ENTER, AWAIT_FOCUS, KEY, AWAIT_KEY, AWAIT_CLIENT, RESTORE, AWAIT_RESTORE, DONE } phase = ENTER;
         PHLWINDOWREF                       window;
         WP<CWLSurfaceResource>             surface;
         bool                               x11 = false;
@@ -420,11 +420,6 @@ namespace {
         // as soon as the borrow ends (see CSavedSelection for an app that owns the user's clipboard).
         std::optional<std::string>         pasteText;
         bool                               pasteOffered = false;
-        // After a borrowed paste's chord the window keeps the keyboard and the offer, with the user's input held,
-        // until the app has read the offer and drawn a frame after that (or PASTE_LAND_MAX).
-        bool                               pasteLanded = false;
-        uint32_t                           commitsAfterRead = 0; // frames drawn after a read the chord asked for finished
-        CHyprSignalListener                pasteCommit;
         // An IME commit (`deskpilot ime`): the text goes to the window in one text-input-v3 commit_string while the
         // borrow holds the app's keyboard, after the app's text-input is moved to the window and the app enables it.
         std::optional<std::string>         imeText;
@@ -554,7 +549,17 @@ namespace {
     std::function<void()> keyboardReplay(std::function<void()> replay);
     // Ends a focus borrow between strokes, before the user's input is delivered (see SKeyOp::borrowing).
     void borrowYield(SKeyOp& op);
-    void borrowPreempt() {
+    void restorePaste();
+    bool borrowedPasteLive();
+    // A borrowed paste's offer goes before the user's key or button reaches its app.
+    void userInputArrives() {
+        if (borrowedPasteLive() && !(g_keyOp && g_keyOp->borrowing))
+            restorePaste();
+    }
+    // MOTION false: pointer motion pastes nothing, so a lingering paste offer stays.
+    void borrowPreempt(bool motion = false) {
+        if (!motion)
+            userInputArrives();
         if (!g_keyOp || !g_keyOp->borrowing)
             return;
         if (g_keyOp->inStroke)
@@ -2833,6 +2838,7 @@ namespace {
         std::vector<WP<IDataDevice>> devices;
         WP<CWLSurfaceResource> surface;
         SP<CEventLoopTimer>    timer;
+        bool                   borrowed = false; // a borrowed paste's: taken back at the user's next key or button
     };
     std::optional<SPaste> g_paste;
     void                  restorePaste();
@@ -2902,7 +2908,16 @@ namespace {
     // tells when a client is done with it, and taking it back after the first read left Chrome with an empty
     // clipboard by the time its chord arrived, so the offer lasts this long.
     constexpr auto PASTE_WAIT = std::chrono::seconds(10);
-    constexpr auto PASTE_LAND_MAX = std::chrono::milliseconds(500);
+    // How long a borrowed paste's offer outlives its borrow. Chrome pastes from the copy it read when offered, in its
+    // renderer, some time after the chord, and nothing the compositor sees says when: taking the offer back at the end
+    // of the borrow lost pastes, and waiting for a sign held the user up to half a second. So the borrow ends with the
+    // chord, and the offer goes at the user's next key or button (before it reaches the app, so their own paste gets
+    // their clipboard) or after this.
+    constexpr auto PASTE_LINGER = std::chrono::seconds(2);
+
+    bool borrowedPasteLive() {
+        return g_paste && g_paste->borrowed;
+    }
 
     // The window's client sees the clipboard it would have without the paste: the user's, if it has keyboard focus,
     // and none otherwise, since Hyprland offers the clipboard only to the focused client.
@@ -3526,11 +3541,12 @@ namespace {
         if (std::exchange(op.preempted, false) || op.next < op.events.size())
             g_borrowStats.preempts++;
         imeRestore(op);
-        // The paste's offer goes as soon as the app has the chord: the user's own paste after this gets their clipboard.
-        if (op.pasteOffered && op.next >= op.events.size()) {
-            restorePaste();
-            op.pasteOffered = false;
+        // The paste's offer lingers for the app to finish pasting (PASTE_LINGER), up to the user's next key or button.
+        if (op.pasteOffered && g_paste) {
+            g_paste->borrowed = true;
+            g_paste->timer->updateTimeout(PASTE_LINGER);
         }
+        op.pasteOffered = false;
         borrowBroker("refocused");
     }
 
@@ -3561,24 +3577,8 @@ namespace {
     // to the X window Hyprland has focused.
     std::optional<ms> restoreStroke(SKeyOp& op) {
         releaseAll(op);
-        if (op.borrowing && op.pasteOffered && !op.pasteLanded && op.error.empty() && op.next >= op.events.size()) {
+        if (op.borrowing && op.pasteOffered && op.next >= op.events.size())
             pasteTrace("chord");
-            op.commitsAfterRead = 0;
-            if (const auto SURFACE = op.surface.lock())
-                op.pasteCommit = SURFACE->m_events.commit.listen([] {
-                    if (g_keyOp && g_keyOp->phase == SKeyOp::PASTE_LAND) {
-                        pasteTrace("commit");
-                        // Chrome reads the offer when it is made and again for the paste: a write finished after the chord.
-                        const auto CHORD = g_pasteTrace.find("chord");
-                        if (CHORD != std::string::npos && g_pasteTrace.find("wrote", CHORD) != std::string::npos)
-                            g_keyOp->commitsAfterRead++;
-                    }
-                });
-            pumpFrames(op.window.lock());
-            op.phase    = SKeyOp::PASTE_LAND;
-            op.deadline = std::chrono::steady_clock::now() + PASTE_LAND_MAX;
-            return X_POLL;
-        }
         if (!op.entered) {
             sendRealMods(op);
             return endStroke(op);
@@ -4053,15 +4053,7 @@ namespace {
                 }
                 return X_POLL;
             case SKeyOp::RESTORE: return restoreStroke(op);
-            case SKeyOp::PASTE_LAND:
-                if (op.commitsAfterRead >= 1 || EXPIRED) {
-                    pasteTrace(EXPIRED ? "expired" : "landed");
-                    op.pasteLanded = true;
-                    op.pasteCommit.reset();
-                    return restoreStroke(op);
-                }
-                pumpFrames(op.window.lock());
-                return X_POLL;
+
             case SKeyOp::AWAIT_RESTORE:
                 if (op.restoreXid ? xFocus() == op.restoreXid : xFocus() != op.xid)
                     return endStroke(op);
@@ -5403,7 +5395,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_pumpTimer = makeShared<CEventLoopTimer>(std::nullopt, pumpTick, nullptr);
     g_pEventLoopManager->addTimer(g_pumpTimer);
     // The user's pointer ends a focus borrow too (borrowPreempt).
-    g_borrowListeners.push_back(Event::bus()->m_events.input.mouse.move.listen([](Vector2D, Event::SCallbackInfo&) { borrowPreempt(); }));
+    g_borrowListeners.push_back(Event::bus()->m_events.input.mouse.move.listen([](Vector2D, Event::SCallbackInfo&) { borrowPreempt(true); }));
     g_borrowListeners.push_back(Event::bus()->m_events.input.mouse.button.listen([](IPointer::SButtonEvent, Event::SCallbackInfo&) { borrowPreempt(); }));
     g_borrowListeners.push_back(Event::bus()->m_events.input.mouse.axis.listen([](IPointer::SAxisEvent, Event::SCallbackInfo&) { borrowPreempt(); }));
 
