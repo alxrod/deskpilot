@@ -25,8 +25,10 @@ off.
 
 Several agents can work on one desktop at once, each with a cursor of its own. Set `DESKPILOT_AGENT` to a name (up to
 32 letters, digits, `-`, `_` or `.`), such as `DESKPILOT_AGENT=CLAUDE-1`, and that agent's cursor carries the name on a
-tag, in a colour taken from the name and kept apart from the other cursors on screen. Without it, actions share one
-unnamed cursor. Actions still run one at a time; the cursors show whose each one is.
+tag, in a colour taken from the name and kept apart from the other cursors on screen. `DESKPILOT_AGENT_COLOR=RRGGBB`
+gives that cursor a colour of the caller's instead, as a layout that shows the agent's windows in its colour does
+(the plugin's `cursor` and `path` requests take it as `color=RRGGBB` after `agent=NAME`). Without a name, actions share
+one unnamed cursor. Actions still run one at a time; the cursors show whose each one is.
 
 An agent can run apps of its own out of the user's sight. `DESKPILOT_AGENT=NAME deskpilot launch CMD...` starts
 an app on the hidden special workspace `special:agent-NAME` and prints its first window. Every window the app opens,

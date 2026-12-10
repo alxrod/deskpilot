@@ -1049,6 +1049,30 @@ namespace {
             return it->second;
         }
 
+        // The hue of `c`, 0 to 1, as hueColor's.
+        double hueOfColor(const CHyprColor& c) {
+            const double MAX = std::max({c.r, c.g, c.b}), MIN = std::min({c.r, c.g, c.b}), D = MAX - MIN;
+            if (D <= 0)
+                return 0;
+            double h = MAX == c.r ? std::fmod((c.g - c.b) / D, 6.0) : MAX == c.g ? (c.b - c.r) / D + 2 : (c.r - c.g) / D + 4;
+            if (h < 0)
+                h += 6;
+            return h / 6;
+        }
+
+        // Gives a named agent's cursor the colour its caller chose (`color=RRGGBB`, from a layout that shows the agent's
+        // windows in that colour) instead of one from its name. Its marker and tag are drawn again in it; it counts with
+        // that hue when another cursor's colour is chosen.
+        void paint(const std::string& name, const CHyprColor& color) {
+            auto& cursor = cursorOf(name);
+            if (cursor.color == color)
+                return;
+            cursor.color = color;
+            cursor.hue   = hueOfColor(color);
+            cursor.marker = {};
+            cursor.tag    = {};
+        }
+
         // A held button keeps its cursor in view however long it is held.
         double alpha(const SCursor& cursor) {
             if (cursor.pressed)
@@ -5272,6 +5296,15 @@ namespace {
             if (agent.empty() || !agentcursor::validName(agent))
                 return refuse(std::format("bad agent name '{}': use up to {} letters, digits, '-', '_' or '.'", agent, agentcursor::NAME_MAX));
             args.erase(args.begin() + 2);
+            // `color=RRGGBB` after it gives that agent's cursor this colour, from now on.
+            if (args.size() >= 3 && args[2].starts_with("color=")) {
+                const auto HEX = args[2].substr(6);
+                if (HEX.size() != 6 || !std::ranges::all_of(HEX, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); }))
+                    return refuse(std::format("bad agent colour '{}': use six hex digits, RRGGBB", HEX));
+                const auto RGB = std::stoul(HEX, nullptr, 16);
+                agentcursor::paint(agent, CHyprColor{((RGB >> 16) & 0xFF) / 255.0, ((RGB >> 8) & 0xFF) / 255.0, (RGB & 0xFF) / 255.0, 1.0});
+                args.erase(args.begin() + 2);
+            }
         }
         if (VERB == "status")
             return IPC::Socket1::SResponse(std::format(R"({{"ok":true,"version":{},"path":{},"busy":{},"queued":{}}})", jsonString(VERSION), jsonString(ownPath()),
@@ -5321,7 +5354,7 @@ namespace {
             return agents::command(args);
         if (VERB == "popups")
             return popupsCommand(args);
-        return refuse("usage: deskpilot path [agent=NAME] <window> <shown|plain|hidden> <step>... | cursor [agent=NAME] <x> <y> | keys <window> <plain|hidden> <hold-ms> <gap-ms> <txn|none> <key event>... | "
+        return refuse("usage: deskpilot path [agent=NAME [color=RRGGBB]] <window> <shown|plain|hidden> <step>... | cursor [agent=NAME [color=RRGGBB]] <x> <y> | keys <window> <plain|hidden> <hold-ms> <gap-ms> <txn|none> <key event>... | "
                       "paste <window> <plain|hidden> <file> <hold-ms> <gap-ms> <txn|none> <key event>... | stage <txn> <key event>... | popups <window> | agent <name> [owner=PID|pid=PID birth=TICKS|owns PID...|adopt ADDRESS ID|release ADDRESS ID|windows ADDRESS...|stop] | "
                       "end <ticket> | wait <ticket> | status; a key event is +code, -code, pHEX, rHEX or tHEX, and a path step sX,Y or s (first), mX,Y, pBUTTON, rBUTTON, wNOTCHES, dMS or n");
     }

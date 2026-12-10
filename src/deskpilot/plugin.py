@@ -32,6 +32,7 @@ BUTTON_CODES = {"left": 272, "right": 273, "middle": 274}
 REQUEST_BYTES = 32 * 1024
 # What the plugin takes as an agent's name: it is shown on the agent's cursor and travels as one word of a request.
 AGENT_NAME = re.compile(r"[A-Za-z0-9._-]{1,32}")
+AGENT_COLOR = re.compile(r"#?([0-9A-Fa-f]{6})")
 
 
 class PluginError(RuntimeError):
@@ -146,14 +147,30 @@ def agent_from_env() -> str | None:
     return name
 
 
+def agent_color_from_env() -> str | None:
+    """The colour DESKPILOT_AGENT_COLOR gives the named agent's cursor, as RRGGBB; None (unset or empty) for the one
+    deskpilot picks from the name."""
+    value = os.environ.get("DESKPILOT_AGENT_COLOR") or None
+    if value is None:
+        return None
+    match = AGENT_COLOR.fullmatch(value)
+    if not match:
+        raise ValueError(f"DESKPILOT_AGENT_COLOR={value!r}: use six hex digits, RRGGBB or #RRGGBB")
+    return match.group(1).upper()
+
+
 @dataclass
 class Plugin:
     run: Runner = run_hyprctl
     # Whose agent cursor shows this caller's actions. Each name has a cursor of its own, in a colour of its own.
     agent: str | None = field(default_factory=agent_from_env)
+    # That cursor's colour, when the caller picks it (a layout showing the agent's windows in it); None: from the name.
+    color: str | None = field(default_factory=agent_color_from_env)
 
     def _agent(self) -> list[str]:
-        return [f"agent={self.agent}"] if self.agent else []
+        if not self.agent:
+            return []
+        return [f"agent={self.agent}", *([f"color={self.color}"] if self.color else [])]
 
     def _send(self, *args: str) -> dict:
         try:

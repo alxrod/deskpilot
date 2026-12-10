@@ -754,6 +754,26 @@ def test_each_agent_names_its_own_cursor(monkeypatch):
         Plugin(run)
 
 
+def test_an_agent_cursor_takes_the_colour_its_caller_picks(monkeypatch):
+    calls = []
+    run = lambda args: calls.append(args) or '{"ok":true}'  # noqa: E731
+    monkeypatch.setenv("DESKPILOT_AGENT", "claude")
+    monkeypatch.setenv("DESKPILOT_AGENT_COLOR", "#ffd43b")
+    Plugin(run).cursor(1, 2)
+    Plugin(run).path("0xabc", "shown", ["m1,2"])
+    # Only a named agent's: the unnamed cursor stays deskpilot's mint.
+    monkeypatch.delenv("DESKPILOT_AGENT")
+    Plugin(run).cursor(1, 2)
+    assert calls == [
+        ["deskpilot", "cursor", "agent=claude", "color=FFD43B", "1", "2"],
+        ["deskpilot", "path", "agent=claude", "color=FFD43B", "0xabc", "shown", "m1,2"],
+        ["deskpilot", "cursor", "1", "2"],
+    ]
+    monkeypatch.setenv("DESKPILOT_AGENT_COLOR", "yellow")
+    with pytest.raises(ValueError, match="DESKPILOT_AGENT_COLOR"):
+        Plugin(run)
+
+
 def test_a_refusal_from_a_stale_plugin_names_the_build_and_the_fix():
     def run(args, version):
         if args[1] == "status":

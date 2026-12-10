@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+- A named agent's cursor can take a colour its caller picks: `DESKPILOT_AGENT_COLOR=RRGGBB` beside `DESKPILOT_AGENT`, or `color=RRGGBB` after `agent=NAME` in the plugin's `cursor` and `path` requests. A layout that shows each agent's windows in a colour of its own (tapestry does) can now show its cursor in the same one; without it the colour still comes from the name.
+
 - A menu deskpilot opens in a hidden window on the workspace in view (a layout that keeps windows out of view there, as tapestry's Map does) no longer takes the user's keyboard and pointer, and the user's click elsewhere no longer closes it. Such a window counted as in view, since Hyprland's own test asks only whether its workspace is shown: the menu's grab went through, the user's typing went into the menu (their Return picked an item), and their next click closed it. A hidden window now counts as out of view, like one on a workspace not shown.
 
 - `type` and `key` work while a virtual keyboard such as `wtype` or a dictation tool is typing. Such a keyboard has a keymap of only the characters it types, and while it was the one used last every other character failed with "no key on the active keymap gives", and a named key such as Return or ctrl could arrive as another key or not at all. When the active keymap lacks a character, or a named key there is not that key, the keys are now resolved on another of the user's keyboards that gives them all, and the target window's app gets that keymap while they are sent, then the active one back. A sequence whose keymap is rebuilt midway (a layout change) now ends with the code `stale` rather than sending keys the new keymap reads differently.
