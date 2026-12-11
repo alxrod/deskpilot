@@ -38,8 +38,9 @@ AGENT_COLOR = re.compile(r"#?([0-9A-Fa-f]{6})")
 class PluginError(RuntimeError):
     """The plugin's refusal. `code` is the plugin's word for its kind: covered (another window or layer is over the
     point), gone (the window or surface went away), not_found (release of a window the agent has not adopted),
-    owns_clipboard (a paste's target app holds the user's clipboard), busy (its queue is full, or the agent is
-    stopping), invalid, unavailable, or refused."""
+    owns_clipboard (a paste's target app holds the user's clipboard), uncertain (a paste was withdrawn before its
+    app took the text, as the user pasted into the app meanwhile, so it may not have landed), busy (its queue is
+    full, or the agent is stopping), invalid, unavailable, or refused."""
 
     def __init__(self, message: str, code: str = "refused"):
         super().__init__(message)

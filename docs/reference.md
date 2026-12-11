@@ -106,6 +106,12 @@ type, and the user's clipboard stays as it is. XWayland windows share one clipbo
 paste into any of its windows is refused with `owns_clipboard`: `type` the text (each newline becomes Return, which
 can submit a form), or ask the user to copy something in another app. `clipboard` reads the user's clipboard, and `clipboard --set` replaces it.
 
+A paste ends once the app has read the text for its chord, usually some 25 milliseconds after it; until then the
+text stays the app's clipboard even if the user's focus moves into the app. The user's own paste into that app waits
+for it, never longer than 150 milliseconds. If the app is still taking the text then (it is busy), neither paste gets
+the other's text: the app is offered no clipboard until the agent's paste lands, so the user's paste pastes nothing
+and the agent's fails with `uncertain`, as it may not have landed. Check the field before pasting again.
+
 `type` sends keys as fast as the app reads them, about 1 KB a second into Chrome. An app that reads keys once per frame
 needs `--delay 0.1` or more: each key is held that long, with the same gap before the next. For
 long text, `paste` is faster still.
@@ -130,7 +136,8 @@ keeps one input device open for the session, and the apps it launched close when
 
 Every expected failure has a code, one stable word to branch on: `not_found`, `ambiguous`, `not_visible`,
 `offscreen`, `stale`, `covered` (another window is over the point), `gone` (the window closed), `owns_clipboard`
-(a paste's target app holds the user's clipboard), `refused`, `busy`, `no_tree`, `unavailable`, `timeout` or
+(a paste's target app holds the user's clipboard), `uncertain` (a paste was withdrawn before the app took it),
+`refused`, `busy`, `no_tree`, `unavailable`, `timeout` or
 `invalid`. The CLI prints `deskpilot: CODE: message` on stderr, or `{"code": ..., "message": ...}` with `--json`, and
 exits 2. `release` of a window the agent has not adopted is `not_found`. An MCP tool refuses an argument it does not
 take, and otherwise returns an error result whose text is `CODE: message` and whose structured content is `{"code": ..., "message": ...}`.

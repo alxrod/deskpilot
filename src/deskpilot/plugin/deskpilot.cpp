@@ -88,8 +88,11 @@
 // waits for the next idle moment. A click borrows for one event-loop turn: its whole path, waits dropped. Keys wait for
 // the app's ack every so many events (tapestry's ack_every), a chord's on every event.
 //
-// A borrowed paste offers its text to the app alone only once the borrow begins, and takes it back once the app has
-// read it for the chord and drawn a frame (or after PASTE_LAND_MAX), holding the user's input until then. When the app
+// A borrowed paste offers its text to the app alone only once the borrow begins. Any paste's offer then stays until the
+// app has read the text for the chord (SKeyOp::LAND, see LAND_QUIET), whatever asks for it back meanwhile. Only the
+// user's own paste into that app waits for it, and nothing of the user's waits longer than USER_HOLD_CAP, 150 ms: a
+// borrowed stroke the app is slow to acknowledge gives way (giveWay), and a paste still landing when the user's has
+// waited that long is withdrawn, so neither gets the other's text (withdrawPaste). When the app
 // owns the user's clipboard it pastes its own copy whatever it is offered, so the clipboard is first read in every type
 // it offers, byte for byte, and served again from the plugin (CSavedSelection); the primary selection is not touched.
 //
@@ -350,8 +353,16 @@ namespace {
     std::optional<SOp> g_op;
     bool               g_gliding = false; // a SHOWN action waits for the agent cursor to land
 
+    // The longest the user's own input is held while deskpilot borrows their app's focus (a borrowed stroke), or while
+    // their paste into the app waits for the agent's paste to land: a firm cap. Past it the user's input goes on and
+    // deskpilot gives way (giveWay, releaseLandHold).
+    constexpr auto USER_HOLD_CAP = ms(150);
+    // When deskpilot acts on it: the event loop runs a timer a millisecond or two late, and the held input is replayed
+    // after that, so it gives way this much early to keep the cap.
+    constexpr auto USER_HOLD_DEADLINE = USER_HOLD_CAP - ms(10);
+
     struct SKeyOp {
-        enum ePhase { ENTER, AWAIT_FOCUS, KEY, AWAIT_KEY, AWAIT_CLIENT, RESTORE, AWAIT_RESTORE, DONE } phase = ENTER;
+        enum ePhase { ENTER, AWAIT_FOCUS, KEY, AWAIT_KEY, AWAIT_CLIENT, RESTORE, AWAIT_RESTORE, LAND, DONE } phase = ENTER;
         PHLWINDOWREF                       window;
         WP<CWLSurfaceResource>             surface;
         bool                               x11 = false;
@@ -427,12 +438,50 @@ namespace {
         std::chrono::steady_clock::time_point imeDeadline; // a borrow waits for the client's ack every this many key events, and at the end
         uint32_t                           borrowKeys = 0; // key events sent in this borrow
         std::string                        lastWait;
+        // When the first of the user's input held by this borrowed stroke came: the stroke gives way USER_HOLD_DEADLINE
+        // after it (giveWay).
+        std::optional<std::chrono::steady_clock::time_point> heldSince;
+        // The stroke under way: the event it began at, and whether it has pressed a key other than a modifier, after
+        // which it has typed something, so giving way finishes it rather than sending it again.
+        bool                               strokeOpen = false, strokeTyped = false;
+        size_t                             strokeStart = 0;
+        // A paste: the sequence ends once the app has read its text for the chord (LAND), so the next action, or the
+        // user's own paste, never replaces the offer before that.
+        bool                               paste = false;
+        // While it lands: the source's activity() when the app was last pinged, and when it answered that ping.
+        std::optional<uint64_t>                              landPinged;
+        std::optional<std::chrono::steady_clock::time_point> landPongAt;
+        // The user's input this stroke holds includes their own paste into the app (see endStroke), and the paste's
+        // offer was withdrawn (withdrawPaste).
+        bool                                                 userPasteHeld = false, pasteWithdrawn = false;
     };
     std::optional<SKeyOp> g_keyOp;
+
+    // The user's own paste into the app while the agent's paste lands waits for it, so their paste gets their
+    // clipboard and the agent's chord the agent's text; at most USER_HOLD_CAP. Their input after it waits with it, in
+    // the order it came.
+    struct SLandHold {
+        std::vector<std::function<void()>> held;
+        SP<CEventLoopTimer>                timer;
+    };
+    std::optional<SLandHold> g_landHold;
+    void                     releaseLandHold();
+    std::function<void()>    timedHold(std::function<void()> replay);
+    bool holdForLanding(std::function<void()> replay) {
+        if (!g_landHold)
+            return false;
+        g_landHold->held.emplace_back(timedHold(std::move(replay)));
+        return true;
+    }
 
     // Measurements for the focus-borrowing spike: `hyprctl deskpilot borrowstats [reset]`.
     struct SBorrowStats {
         uint64_t            borrows = 0, preempts = 0, refusals = 0, waitedOps = 0, clipboardTakeovers = 0, pointerBorrows = 0;
+        uint64_t            gaveWay = 0, landed = 0, landedWithoutRead = 0, landMaxed = 0; // giveWay; pastes landed, and how
+        // The user's input a keystroke or a landing paste held: how many events, how long the longest waited, and how
+        // many waited longer than USER_HOLD_CAP.
+        uint64_t            userHeld = 0, userHeldOverCap = 0, landHolds = 0; // landHolds: the user's pastes that waited for a landing
+        double              userHeldMaxMs = 0;
         std::vector<double> pointerBorrowMs;
         std::vector<double> borrowMs, waitMs;
         std::vector<uint32_t> keysPerBorrow;
@@ -440,6 +489,17 @@ namespace {
     };
     SBorrowStats g_borrowStats;
     xcb_connection_t*     g_x = nullptr;
+
+    // A held input event that counts how long it waited when it is replayed (SBorrowStats::userHeld).
+    std::function<void()> timedHold(std::function<void()> replay) {
+        return [since = std::chrono::steady_clock::now(), replay = std::move(replay)]() mutable {
+            const auto WAITED = std::chrono::steady_clock::now() - since;
+            g_borrowStats.userHeld++;
+            g_borrowStats.userHeldOverCap += WAITED > USER_HOLD_CAP;
+            g_borrowStats.userHeldMaxMs = std::max(g_borrowStats.userHeldMaxMs, std::chrono::duration<double, std::milli>(WAITED).count());
+            replay();
+        };
+    }
 
     // ---- the queue ----
 
@@ -485,7 +545,13 @@ namespace {
     bool holdForStroke(std::function<void()> replay) {
         if (!g_keyOp || !g_keyOp->holding)
             return false;
-        g_keyOp->heldInput.emplace_back(std::move(replay));
+        g_keyOp->heldInput.emplace_back(timedHold(std::move(replay)));
+        // The first input a borrowed stroke holds starts its clock: the stroke's timer fires by USER_HOLD_DEADLINE.
+        if (g_keyOp->borrowing && !g_keyOp->heldSince) {
+            g_keyOp->heldSince = std::chrono::steady_clock::now();
+            if (g_keyOp->timer && g_keyOp->timer->leftUs() > std::chrono::duration<float, std::micro>(USER_HOLD_DEADLINE).count())
+                g_keyOp->timer->updateTimeout(USER_HOLD_DEADLINE);
+        }
         return true;
     }
 
@@ -505,7 +571,7 @@ namespace {
             g_op->heldInput.emplace_back(replay);
             return;
         }
-        if (!holdForStroke(replay))
+        if (!holdForStroke(replay) && !holdForLanding(replay))
             run(event);
     }
 
@@ -550,11 +616,14 @@ namespace {
     // Ends a focus borrow between strokes, before the user's input is delivered (see SKeyOp::borrowing).
     void borrowYield(SKeyOp& op);
     void restorePaste();
+    void requestRestore();
     bool borrowedPasteLive();
-    // A borrowed paste's offer goes before the user's key or button reaches its app.
+    bool startLandHold(const SP<IKeyboard>& keyboard, const IKeyboard::SKeyEvent& e);
+    bool isPasteChord(const SP<IKeyboard>& keyboard, uint32_t keycode);
+    // A borrowed paste's offer goes before the user's key or button reaches its app, or once it has landed.
     void userInputArrives() {
         if (borrowedPasteLive() && !(g_keyOp && g_keyOp->borrowing))
-            restorePaste();
+            requestRestore();
     }
     // MOTION false: pointer motion pastes nothing, so a lingering paste offer stays.
     void borrowPreempt(bool motion = false) {
@@ -605,6 +674,13 @@ namespace {
         borrowPreempt();
         auto       replay = [self, e, keyboard] { reinterpret_cast<KeyFn>(g_keyHook->m_original)(self, e, keyboard); };
         const bool SEAT   = g_op && !g_op->direct;
+        if (!SEAT && !pointerHoldsKeys() && !(g_keyOp && g_keyOp->holding) && (g_landHold || startLandHold(keyboard, e))) {
+            holdForLanding(keyboardReplay([self, keyboard, replay] {
+                reinterpret_cast<ModFn>(g_modHook->m_original)(self, keyboard);
+                replay();
+            }));
+            return;
+        }
         if (SEAT) {
             // A release goes where its press went, whether that was before the action or during it: held, its client
             // would go on repeating the key until replay. Unless an event of its keycode is held: Hyprland merges a
@@ -629,8 +705,11 @@ namespace {
             if (pointerHoldsKeys()) {
                 g_op->heldInput.emplace_back(std::move(held));
                 g_op->heldKeys.push_back(e.keycode);
-            } else
+            } else {
+                if (g_keyOp->paste && e.state == WL_KEYBOARD_KEY_STATE_PRESSED && isPasteChord(keyboard, e.keycode))
+                    g_keyOp->userPasteHeld = true;
                 holdForStroke(std::move(held));
+            }
         } else
             replay();
     }
@@ -644,6 +723,8 @@ namespace {
             g_op->heldInput.emplace_back(keyboardReplay(replay));
         else if (g_keyOp && g_keyOp->holding)
             holdForStroke(keyboardReplay(replay));
+        else if (g_landHold)
+            holdForLanding(keyboardReplay(replay));
         else
             replay();
     }
@@ -2863,9 +2944,29 @@ namespace {
         WP<CWLSurfaceResource> surface;
         SP<CEventLoopTimer>    timer;
         bool                   borrowed = false; // a borrowed paste's: taken back at the user's next key or button
+        // From the chord until the app has read the text for it (CPasteSource::landed): the offer stays whatever asks
+        // for it back meanwhile, the user's next key or button, a timer, or Hyprland sending the app the seat's
+        // selection when its keyboard focus changes, and goes once the paste has landed (restoreWhenLanded).
+        bool                   landing = false, restoreWhenLanded = false;
+        // The user pasted into the app and the app was still taking the agent's paste at USER_HOLD_CAP: the offer was
+        // withdrawn (withdrawPaste), so the paste may not have landed.
+        bool                   withdrawn = false;
     };
     std::optional<SPaste> g_paste;
     void                  restorePaste();
+
+    // When the app has read a paste's text for its chord. Chrome asks for it twice after the chord, the first time
+    // within a millisecond and the second a few milliseconds later, and pastes what the second read gets: an offer
+    // replaced before then pastes the replacement, the user's clipboard, into the agent's page. So the paste has
+    // landed once every read asked for after the chord has been written and none has come for LAND_QUIET; when none
+    // comes in LAND_NO_READ, the app pastes the copy it read when the text was offered. An app that stops between its
+    // reads (busy, or swapped out) looks the same as one that has finished, so both periods run from the app's answer
+    // to a ping sent after its latest read, not from the read (SKeyOp::landPongAt). LAND_MAX bounds it. The user's
+    // input is not held for it, except their own paste into the app (g_landHold, at most USER_HOLD_CAP).
+    constexpr auto LAND_QUIET   = ms(20);
+    constexpr auto LAND_NO_READ = ms(500);
+    constexpr auto LAND_MAX     = std::chrono::seconds(2);
+    constexpr auto LAND_POLL    = ms(2);
 
     // Text a paste offers as one window client's clipboard. It is never the seat's selection, so the user's clipboard
     // and every other client's stay as they are. A read is written as the client's pipe takes it, so a long text never
@@ -2883,9 +2984,47 @@ namespace {
         std::vector<std::string> mimes() override {
             return {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"};
         }
+        const std::string& text() const {
+            return m_text;
+        }
+        // The chord's key was pressed now: the reads the app asks for from here on are the ones it pastes from.
+        void markChord() {
+            m_chordAt = std::chrono::steady_clock::now();
+        }
+        bool writing() const {
+            return !m_writes.empty();
+        }
+        // Whether the app has what it pastes for the chord (see LAND_QUIET), and so the offer may go. `answered` is
+        // when the app answered a ping sent after its latest read, if it has.
+        bool landed(std::optional<std::chrono::steady_clock::time_point> answered) const {
+            if (!m_chordAt)
+                return false;
+            const auto NOW = std::chrono::steady_clock::now();
+            if (NOW - *m_chordAt >= LAND_MAX)
+                return true;
+            if (!answered || std::ranges::any_of(m_writes, [](const SWrite* write) { return write->afterChord; }))
+                return false;
+            if (!m_chordReads)
+                return NOW - std::max(*m_chordAt, *answered) >= LAND_NO_READ;
+            return NOW - std::max(m_lastWritten, *answered) >= LAND_QUIET;
+        }
+        // Counts the app's reads after the chord and their writes: a change means the app has done something since.
+        uint64_t activity() const {
+            return m_activity;
+        }
+        // How it landed, for borrowstats: 0 read for the chord, 1 none in LAND_NO_READ, 2 LAND_MAX.
+        int landedHow() const {
+            if (m_chordAt && std::chrono::steady_clock::now() - *m_chordAt >= LAND_MAX)
+                return 2;
+            return m_chordReads ? 0 : 1;
+        }
         void send(const std::string&, Hyprutils::OS::CFileDescriptor fd) override {
-            pasteTrace("read");
-            auto* write = new SWrite{.source = this, .fd = std::move(fd)};
+            pasteTrace(m_chordAt ? "read+" : "read");
+            auto* write = new SWrite{.source = this, .fd = std::move(fd), .afterChord = m_chordAt.has_value()};
+            if (write->afterChord) {
+                m_chordReads++;
+                m_activity++;
+            }
             fcntl(write->fd.get(), F_SETFL, fcntl(write->fd.get(), F_GETFL) | O_NONBLOCK);
             write->event = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, write->fd.get(), WL_EVENT_WRITABLE, onWritable, write);
             m_writes.push_back(write);
@@ -2898,8 +3037,9 @@ namespace {
         struct SWrite {
             CPasteSource*                  source = nullptr;
             Hyprutils::OS::CFileDescriptor fd;
-            size_t                         written = 0;
-            wl_event_source*               event   = nullptr;
+            bool                           afterChord = false; // asked for after the chord
+            size_t                         written    = 0;
+            wl_event_source*               event      = nullptr;
         };
 
         static int onWritable(int, uint32_t mask, void* data) {
@@ -2916,6 +3056,10 @@ namespace {
                 write->written += N;
             }
             pasteTrace(std::format("wrote{}", write->written));
+            if (write->afterChord) {
+                write->source->m_lastWritten = std::chrono::steady_clock::now();
+                write->source->m_activity++;
+            }
             std::erase(write->source->m_writes, write);
             wl_event_source_remove(write->event);
             delete write;
@@ -2924,7 +3068,15 @@ namespace {
 
         std::string          m_text;
         std::vector<SWrite*> m_writes;
+        std::optional<std::chrono::steady_clock::time_point> m_chordAt;
+        std::chrono::steady_clock::time_point               m_lastWritten;
+        int                                                  m_chordReads = 0;
+        uint64_t                                             m_activity   = 0;
     };
+
+    // Offers taken back while the app was still reading them: kept until their writes finish, so a read under way
+    // is never cut short.
+    std::vector<SP<CPasteSource>> g_retiredSources;
 
     // How long a window keeps the pasted text as its clipboard. A client may read the text as soon as it is offered,
     // as Chrome does to cache it, and paste that copy when the chord arrives; another reads it at the chord. A client
@@ -2936,7 +3088,7 @@ namespace {
     // renderer, some time after the chord, and nothing the compositor sees says when: taking the offer back at the end
     // of the borrow lost pastes, and waiting for a sign held the user up to half a second. So the borrow ends with the
     // chord, and the offer goes at the user's next key or button (before it reaches the app, so their own paste gets
-    // their clipboard) or after this.
+    // their clipboard) or after this, though never before the paste has landed (requestRestore).
     constexpr auto PASTE_LINGER = std::chrono::seconds(2);
 
     bool borrowedPasteLive() {
@@ -2951,6 +3103,9 @@ namespace {
         auto paste = std::move(*g_paste);
         g_paste.reset();
         dropTimer(paste.timer);
+        std::erase_if(g_retiredSources, [](const auto& source) { return !source->writing(); });
+        if (paste.source->writing())
+            g_retiredSources.push_back(paste.source);
         const auto FOCUS   = g_pSeatManager->m_state.keyboardFocusResource.lock();
         const auto SURFACE = paste.surface.lock();
         const bool FOCUSED = FOCUS && SURFACE && FOCUS->client() == SURFACE->client();
@@ -2959,6 +3114,138 @@ namespace {
             if (const auto DEVICE = weak.lock())
                 ((*PROTO::data).*member(SSendSelection{}))(DEVICE, FOCUSED && DEVICE == PRIMARY ? g_pSeatManager->m_selection.currentSelection.lock() : nullptr);
         }
+    }
+
+    // The offer goes back now, or once the paste has landed while it is landing.
+    void requestRestore() {
+        if (g_paste && g_paste->landing) {
+            g_paste->restoreWhenLanded = true;
+            return;
+        }
+        restorePaste();
+    }
+
+    // The paste's chord was pressed: it lands from now (see SPaste::landing).
+    void pasteChord() {
+        if (!g_paste)
+            return;
+        g_paste->source->markChord();
+        g_paste->landing = true;
+        pasteTrace("press");
+    }
+
+    // The paste has landed: an offer the user's input or Hyprland asked back goes now, then the user's own paste that
+    // waited for it.
+    void endLanding() {
+        if (g_paste && std::exchange(g_paste->landing, false)) {
+            const int HOW = g_paste->source->landedHow();
+            g_borrowStats.landed++;
+            g_borrowStats.landedWithoutRead += HOW == 1;
+            g_borrowStats.landMaxed += HOW == 2;
+            pasteTrace("landed");
+            if (std::exchange(g_paste->restoreWhenLanded, false))
+                restorePaste();
+        }
+        releaseLandHold();
+    }
+
+    void releaseLandHold() {
+        if (!g_landHold)
+            return;
+        auto hold = std::move(*g_landHold);
+        g_landHold.reset();
+        dropTimer(hold.timer);
+        SInputOwner user{false};
+        for (auto& replay : hold.held)
+            replay();
+    }
+
+    // The user's paste into the app has waited USER_HOLD_CAP for the agent's to land, and goes on now. The app has one
+    // clipboard for both, so while it is still taking the agent's text, whichever it offers, one paste could get the
+    // other's text: the user's clipboard in the agent's page, or the agent's text in the user's. It is offered
+    // neither: no clipboard, until the agent's paste has landed and the user's goes back. The user's paste pastes
+    // nothing (they paste again), and the agent's is reported as maybe not landed (PASTE_WITHDRAWN).
+    using SendSelectionFn = void (*)(CWLDataDeviceProtocol*, SP<IDataDevice>, SP<IDataSource>);
+    CFunctionHook* g_sendSelectionHook = nullptr;
+    void withdrawPaste() {
+        if (!g_paste || !g_paste->landing)
+            return;
+        g_paste->withdrawn = g_paste->restoreWhenLanded = true;
+        if (g_keyOp)
+            g_keyOp->pasteWithdrawn = true;
+        for (const auto& weak : g_paste->devices) {
+            const auto DEVICE = weak.lock();
+            if (!DEVICE)
+                continue;
+            // Past the hook, which would keep the offer while the paste lands.
+            if (g_sendSelectionHook)
+                reinterpret_cast<SendSelectionFn>(g_sendSelectionHook->m_original)(PROTO::data.get(), DEVICE, nullptr);
+            else
+                ((*PROTO::data).*member(SSendSelection{}))(DEVICE, nullptr);
+        }
+        pasteTrace("withdrawn");
+    }
+
+    // Ctrl+V, Ctrl+Shift+V or Shift+Insert on the keyboard's own state: the user pasting.
+    bool isPasteChord(const SP<IKeyboard>& keyboard, uint32_t keycode) {
+        if (!keyboard || !keyboard->m_xkbState)
+            return false;
+        const auto STATE = keyboard->m_xkbState;
+        const auto SYM   = xkb_state_key_get_one_sym(STATE, keycode + 8);
+        const bool CTRL  = xkb_state_mod_name_is_active(STATE, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+        const bool SHIFT = xkb_state_mod_name_is_active(STATE, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
+        return (CTRL && (SYM == XKB_KEY_v || SYM == XKB_KEY_V)) || (SHIFT && SYM == XKB_KEY_Insert);
+    }
+
+    // The held input of a stroke that ended while its paste lands, the user's own paste into the app among it: it
+    // waits on with the landing, until USER_HOLD_DEADLINE after `since`, the first of it held.
+    void landHoldFromStroke(std::vector<std::function<void()>> held, std::chrono::steady_clock::time_point since) {
+        const auto LEFT = std::chrono::duration_cast<ms>(since + USER_HOLD_DEADLINE - std::chrono::steady_clock::now());
+        g_borrowStats.landHolds++;
+        if (LEFT <= ms(0)) {
+            withdrawPaste();
+            SInputOwner user{false};
+            for (auto& replay : held)
+                replay();
+            return;
+        }
+        g_landHold.emplace();
+        g_landHold->held = std::move(held);
+        g_landHold->timer = makeShared<CEventLoopTimer>(LEFT, [](SP<CEventLoopTimer>, void*) {
+            withdrawPaste();
+            releaseLandHold();
+        }, nullptr);
+        g_pEventLoopManager->addTimer(g_landHold->timer);
+    }
+
+    // The user pastes into the app whose paste is landing: their input waits for it, at most USER_HOLD_CAP.
+    bool startLandHold(const SP<IKeyboard>& keyboard, const IKeyboard::SKeyEvent& e) {
+        if (!g_paste || !g_paste->landing || e.state != WL_KEYBOARD_KEY_STATE_PRESSED || !isPasteChord(keyboard, e.keycode))
+            return false;
+        const auto FOCUS   = g_pSeatManager->m_state.keyboardFocusResource.lock();
+        const auto SURFACE = g_paste->surface.lock();
+        if (!FOCUS || !SURFACE || FOCUS->client() != SURFACE->client())
+            return false;
+        g_landHold.emplace();
+        g_borrowStats.landHolds++;
+        g_landHold->timer = makeShared<CEventLoopTimer>(USER_HOLD_DEADLINE, [](SP<CEventLoopTimer>, void*) {
+            withdrawPaste();
+            releaseLandHold();
+        }, nullptr);
+        g_pEventLoopManager->addTimer(g_landHold->timer);
+        return true;
+    }
+
+    // Hyprland sends a client the seat's selection when its keyboard focus changes, or the user copies: to the app
+    // whose paste is landing, that would replace the offer before the app read it (with follow_mouse, the pointer
+    // crossing into the app is enough). It goes once the paste has landed instead.
+    void hkSendSelectionToDevice(CWLDataDeviceProtocol* self, SP<IDataDevice> device, SP<IDataSource> selection) {
+        if (g_paste && g_paste->landing && selection.get() != g_paste->source.get() &&
+            std::ranges::any_of(g_paste->devices, [&](const auto& weak) { return weak.lock() == device; })) {
+            g_paste->restoreWhenLanded = true;
+            return;
+        }
+        reinterpret_cast<SendSelectionFn>(g_sendSelectionHook->m_original)(self, device, selection);
     }
 
     // Whether `client` may own the seat's selection, the user's clipboard: its source is one of the client's own
@@ -2971,6 +3258,8 @@ namespace {
         return !DEVICE || DEVICE->client() == client;
     }
 
+    constexpr auto PASTE_WITHDRAWN = "the user pasted into the app while it was too slow to take the text, so the paste was withdrawn to keep each "
+                                     "paste's text its own: it may not have landed, so check the field before pasting again";
     constexpr auto OWNS_CLIPBOARD = "this window's app holds the user's clipboard, so it would paste that instead of the text, and taking the "
                                     "clipboard from it would lose the user's copy: type the text instead (type sends each newline as Return, "
                                     "which can submit a form), or ask the user to copy something in another app first";
@@ -2989,7 +3278,7 @@ namespace {
             return SRefusal{OWNS_CLIPBOARD, "owns_clipboard"};
         restorePaste();
         g_paste.emplace(SPaste{.source = makeShared<CPasteSource>(std::move(text)), .device = DEVICE, .surface = SURFACE});
-        g_paste->timer = makeShared<CEventLoopTimer>(PASTE_WAIT, [](SP<CEventLoopTimer>, void*) { restorePaste(); }, nullptr);
+        g_paste->timer = makeShared<CEventLoopTimer>(PASTE_WAIT, [](SP<CEventLoopTimer>, void*) { requestRestore(); }, nullptr);
         g_pEventLoopManager->addTimer(g_paste->timer);
         // GTK keeps a data device per seat and pastes from the seat of its last input. Hyprland's lookup returns
         // only the first device, so offer to every device of this client, without changing the shared selection.
@@ -3480,6 +3769,13 @@ namespace {
             xkb_state_unref(op.xkb);
         for (auto& replay : op.heldInput)
             replay();
+        // Ended before its paste landed (an error after the chord, the plugin unloading): it lands now.
+        const bool WITHDRAWN = op.pasteWithdrawn || (g_paste && g_paste->withdrawn);
+        endLanding();
+        if (op.error.empty() && WITHDRAWN) {
+            op.error = PASTE_WITHDRAWN;
+            op.code  = "uncertain";
+        }
         complete(op.ticket, op.error.empty() ? okReply() : errorReply(op.error, op.code));
         startNext();
     }
@@ -3487,8 +3783,10 @@ namespace {
     // The stroke is over: a focus change Hyprland made meanwhile takes effect, the user's held input is replayed, and
     // the next stroke follows after the gap.
     std::optional<ms> endStroke(SKeyOp& op) {
-        op.holding  = false;
-        op.inStroke = false;
+        op.holding    = false;
+        op.inStroke   = false;
+        op.strokeOpen = false;
+        const auto HELD_SINCE = std::exchange(op.heldSince, std::nullopt);
         // A window off screen draws what the keys changed only with frame callbacks.
         pumpFrames(op.window.lock());
         // The deferred focus change and the held input are Hyprland's and the user's, not the stroke's.
@@ -3500,11 +3798,18 @@ namespace {
         }
         auto held = std::move(op.heldInput);
         op.heldInput.clear();
-        for (auto& replay : held)
-            replay();
+        // The user's own paste into the app, held by the stroke, would get the agent's text while it lands: it waits
+        // on for the landing, the time it has waited already counted against USER_HOLD_CAP.
+        if (std::exchange(op.userPasteHeld, false) && g_paste && g_paste->landing && !held.empty())
+            landHoldFromStroke(std::move(held), HELD_SINCE.value_or(std::chrono::steady_clock::now()));
+        else {
+            for (auto& replay : held)
+                replay();
+        }
         if (!op.error.empty() || op.next >= op.events.size()) {
-            op.phase = SKeyOp::DONE;
-            return std::nullopt;
+            // A paste ends once the app has read its text for the chord (SPaste::landing).
+            op.phase = op.error.empty() && op.paste && g_paste && g_paste->landing ? SKeyOp::LAND : SKeyOp::DONE;
+            return op.phase == SKeyOp::LAND ? std::optional<ms>{LAND_POLL} : std::nullopt;
         }
         op.phase = SKeyOp::ENTER;
         return op.borrowing ? op.borrowGap : op.gap;
@@ -3803,9 +4108,46 @@ namespace {
         return surface && FOCUS && FOCUS->client() == surface->client();
     }
 
+    // Whether the key sets, latches or locks a modifier on the sequence's keymap.
+    bool isModifierKey(const SKeyOp& op, uint32_t code) {
+        const auto KEYMAP = op.xkb ? xkb_state_get_keymap(op.xkb) : nullptr;
+        const auto STATE  = KEYMAP ? xkb_state_new(KEYMAP) : nullptr;
+        if (!STATE)
+            return false;
+        const auto CHANGED = xkb_state_update_key(STATE, code + 8, XKB_KEY_DOWN);
+        xkb_state_unref(STATE);
+        return CHANGED & XKB_STATE_MODS_EFFECTIVE;
+    }
+
+    // The user's input has waited USER_HOLD_DEADLINE for a borrowed stroke (the app was slow to acknowledge its keys): the
+    // stroke gives way. One that has typed nothing yet, modifiers at most, lets go of them and is sent again at the
+    // next borrow, a paste's offer taken back with it; one that has typed is finished with its releases. Either way the
+    // borrow ends there and the user's input goes on.
+    std::optional<ms> giveWay(SKeyOp& op) {
+        g_borrowStats.gaveWay++;
+        releaseAll(op);
+        if (!op.strokeTyped && !op.imeCommitted) {
+            op.next = op.strokeStart;
+            if (op.pasteOffered && g_paste && !g_paste->landing) {
+                op.pasteText    = g_paste->source->text();
+                op.pasteOffered = false;
+                restorePaste();
+            }
+        } else {
+            while (op.next < op.events.size() && !op.events[op.next].press)
+                op.next++;
+        }
+        op.preempted = true;
+        return restoreStroke(op);
+    }
+
     // One step of a key sequence: how long to wait before the next, or nothing to go on in this event-loop turn.
     std::optional<ms> keyStep(SKeyOp& op) {
         const bool EXPIRED = std::chrono::steady_clock::now() > op.deadline;
+        // A timer fires a little early at times, so the cap counts from a millisecond before.
+        if ((op.phase == SKeyOp::KEY || op.phase == SKeyOp::AWAIT_CLIENT) && op.inStroke && op.holding && op.borrowing && op.heldSince &&
+            std::chrono::steady_clock::now() - *op.heldSince >= USER_HOLD_DEADLINE - ms(1))
+            return giveWay(op);
         switch (op.phase) {
             case SKeyOp::ENTER: {
                 const auto WINDOW = op.window.lock();
@@ -4027,9 +4369,19 @@ namespace {
                         return WAIT;
                 }
                 const auto EVENT = op.events[op.next];
+                if (!op.strokeOpen) {
+                    op.strokeOpen  = true;
+                    op.strokeTyped = false;
+                    op.strokeStart = op.next;
+                }
                 if (EVENT.locks && EVENT.press)
                     setLocks(op, *EVENT.locks);
                 sendKey(op, EVENT.code, EVENT.press);
+                if (EVENT.press && !isModifierKey(op, EVENT.code))
+                    op.strokeTyped = true;
+                // A paste's chord is its last press: the reads the app asks for from here are the ones it pastes.
+                if (op.paste && EVENT.press && std::none_of(op.events.begin() + op.next + 1, op.events.end(), [](const auto& event) { return event.press; }))
+                    pasteChord();
                 if (op.borrowing)
                     op.borrowKeys++;
                 if (EVENT.locks && !EVENT.press)
@@ -4086,6 +4438,26 @@ namespace {
                     return endStroke(op);
                 }
                 return X_POLL;
+            case SKeyOp::LAND:
+                if (g_paste && g_paste->landing) {
+                    // A ping after the app's latest read; its answer starts LAND_QUIET (see LAND_QUIET). With no
+                    // surface or xdg_wm_base to ping, the timing alone decides.
+                    const auto ACTIVITY = g_paste->source->activity();
+                    if (op.landPinged != ACTIVITY) {
+                        op.landPinged = ACTIVITY;
+                        op.landPongAt.reset();
+                        if (!op.surface.lock() || !clientBarrier(op))
+                            op.landPongAt = std::chrono::steady_clock::now();
+                    } else if (!op.landPongAt && op.clientPong) {
+                        op.landPongAt = std::chrono::steady_clock::now();
+                        pasteTrace("pong");
+                    }
+                    if (!g_paste->source->landed(op.landPongAt))
+                        return LAND_POLL;
+                }
+                endLanding();
+                op.phase = SKeyOp::DONE;
+                return std::nullopt;
             case SKeyOp::DONE: break;
         }
         return std::nullopt;
@@ -4501,6 +4873,7 @@ namespace {
                 if (const auto ERROR = offerPaste(op.window.lock(), std::move(*text)))
                     return ERROR;
             }
+            op.paste = !IME;
             const auto ERROR = startKeys(std::move(op), ticket);
             if (ERROR && text)
                 restorePaste();
@@ -5343,9 +5716,11 @@ namespace {
                     out += std::format("{}{}", i ? "," : "", v[i]);
                 return out + "]";
             };
-            return IPC::Socket1::SResponse(std::format(R"({{"ok":true,"borrows":{},"preempts":{},"refusals":{},"waited_ops":{},"borrow_ms":{},"wait_ms":{},"keys_per_borrow":{},"paste_trace":{},"clipboard_takeovers":{},"pointer_borrows":{},"pointer_borrow_ms":{},"last_refusal":{},"waiting":{}}})",
+            return IPC::Socket1::SResponse(std::format(R"({{"ok":true,"borrows":{},"preempts":{},"refusals":{},"waited_ops":{},"borrow_ms":{},"wait_ms":{},"keys_per_borrow":{},"paste_trace":{},"clipboard_takeovers":{},"pointer_borrows":{},"pointer_borrow_ms":{},"gave_way":{},"pastes_landed":{},"landed_without_read":{},"land_maxed":{},"user_held":{},"user_held_max_ms":{:.1f},"user_held_over_cap":{},"land_holds":{},"last_refusal":{},"waiting":{}}})",
                                                        g_borrowStats.borrows, g_borrowStats.preempts, g_borrowStats.refusals, g_borrowStats.waitedOps,
                                                        LIST(g_borrowStats.borrowMs), LIST(g_borrowStats.waitMs), LIST(g_borrowStats.keysPerBorrow), jsonString(g_pasteTrace), g_borrowStats.clipboardTakeovers, g_borrowStats.pointerBorrows, LIST(g_borrowStats.pointerBorrowMs),
+                                                       g_borrowStats.gaveWay, g_borrowStats.landed, g_borrowStats.landedWithoutRead, g_borrowStats.landMaxed,
+                                                       g_borrowStats.userHeld, g_borrowStats.userHeldMaxMs, g_borrowStats.userHeldOverCap, g_borrowStats.landHolds,
                                                        jsonString(g_borrowStats.lastRefusal), jsonString(g_keyOp && g_keyOp->borrowQueued ? g_keyOp->lastWait : "")));
         }
         if (VERB == "cursor")
@@ -5416,6 +5791,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_lockHook          = hook(handle, "CPointerConstraintsProtocol", "onLockPointer", reinterpret_cast<void*>(&hkConstrain<g_lockHook, eInert::LOCKED>));
     g_confineHook       = hook(handle, "CPointerConstraintsProtocol", "onConfinePointer", reinterpret_cast<void*>(&hkConstrain<g_confineHook, eInert::CONFINED>));
     g_keyboardModsHook  = hook(handle, "CWLKeyboardResource", "sendMods", reinterpret_cast<void*>(&hkKeyboardSendMods));
+    g_sendSelectionHook = hook(handle, "CWLDataDeviceProtocol", "sendSelectionToDevice", reinterpret_cast<void*>(&hkSendSelectionToDevice));
     syncFocusedMods();
 
     agentcursor::init();
@@ -5463,7 +5839,14 @@ APICALL EXPORT void PLUGIN_EXIT() {
         entry.waiter->resolver->resolve(UNLOADED);
     }
     g_tickets.clear();
+    releaseLandHold();
     restorePaste();
+    g_retiredSources.clear();
+    // The user's clipboard served from the plugin (CSavedSelection) would outlive the plugin's code, and the next
+    // paste anywhere would call into it: the seat's selection is cleared instead, which loses that copy.
+    if (g_savedSelection && g_pSeatManager->m_selection.currentSelection.lock().get() == g_savedSelection.get())
+        g_pSeatManager->setCurrentSelection(nullptr);
+    g_savedSelection.reset();
     if (g_popupLogger)
         wl_protocol_logger_destroy(std::exchange(g_popupLogger, nullptr));
     g_popupGrab.reset();
